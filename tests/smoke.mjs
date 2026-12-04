@@ -120,7 +120,7 @@ function docs(dir) {
   return fs.readdirSync(dir).filter((f) => f.endsWith('.md'))
 }
 
-test('apply() 注册了 turn-stopping 和六个工具', async () => {
+test('apply() 注册了 turn-stopping 和七个工具', async () => {
   const { handlers, calls } = await load({ dryRun: true }, { pressure: 141_397 })
   assert.equal(typeof handlers['agent/turn-stopping'], 'function')
   assert.deepEqual(calls.registered, [
@@ -130,6 +130,7 @@ test('apply() 注册了 turn-stopping 和六个工具', async () => {
     'handoff_chains',
     'chain_relink',
     'handoff_now',
+    'handoff_wait',
   ])
 })
 
@@ -142,6 +143,7 @@ test('工具必须带 output{schema,render}——DSH 0.2.2-rc.5 缺了直接拒�
     'handoff_chains',
     'chain_relink',
     'handoff_now',
+    'handoff_wait',
   ]) {
     const def = calls.defs.find((d) => d.name === name)
     assert.ok(def, `注册里要有 ${name}`)
@@ -182,16 +184,23 @@ test('62% + dryRun：写文档、不建会话、不归档', async () => {
   assert.deepEqual(calls.archived, [])
 })
 
-test('62% + autoStart：起会话（带 agentPreset）、拷权限、归档旧会话', async () => {
+test('62% + autoStart：起会话（带 agentPreset）、拷权限；归档等旧会话这一轮说完', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-docs2-'))
-  const { handlers, calls } = await load({ dryRun: false, handoffDir: dir }, { pressure: 650_000 })
+  const { handlers, calls } = await load({ dryRun: false, handoffDir: dir, settleMs: 5 }, { pressure: 650_000 })
   await handlers['agent/turn-stopping']({ agent: fakeAgent(), turn: 4 })
   const birth = calls.schedule.find((c) => c.op === 'create' && c.req.target.kind === 'new_once')
   assert.ok(birth, '应该起了接班任务')
   assert.equal(birth.req.target.create.agentPreset, 'cordis')
   assert.equal(birth.req.target.create.cwd, '/workspace/demo')
+  assert.match(birth.req.prompt, /handoff_wait\(\{sessionId:'session-old'\}\)/, '第一件事是等旧会话说完')
   assert.match(birth.req.prompt, /session_archive\(\{sessionId:'session-old'\}\)/)
   assert.deepEqual(calls.permissions, [['session-new', 'danger-full-access']])
+  // 1.0.1：交接当场不许归档——这一轮还没说完。
+  await new Promise((done) => setTimeout(done, 30))
+  assert.deepEqual(calls.archived, [], '还在写这一轮时不该归档')
+  // 这一轮说完了（agent 转 idle）→ 补上归档
+  handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+  await new Promise((done) => setTimeout(done, 40))
   assert.deepEqual(calls.archived, ['session-old'])
 })
 
@@ -256,6 +265,17 @@ test('老宿主只有 workspaceRegistry 时，session_archive 也能归档', asy
   assert.deepEqual(calls.archived, ['session-gone'])
 })
 
+test('session_archive 对已归档的会话不报错（接班 prompt 里那一步是兜底）', async () => {
+  const { calls } = await load({ dryRun: true }, { pressure: 141_397 })
+  const wsFile = path.join(process.env.DSH_HOME, 'storages', 'workspace.json')
+  fs.mkdirSync(path.dirname(wsFile), { recursive: true })
+  fs.writeFileSync(wsFile, JSON.stringify({ global: { archivedSessionIds: ['session-gone'] } }))
+  const def = calls.defs.find((d) => d.name === 'session_archive')
+  const out = await def.execute({ sessionId: 'session-gone' }, { agent: fakeAgent('session-x') })
+  assert.deepEqual(out, { ok: true, archived: 'session-gone', via: 'already-archived' })
+  assert.deepEqual(calls.archived, [], '已经归档了就不该再调宿主归档')
+})
+
 test('session_rename 改当前会话的标题', async () => {
   const { calls } = await load({ dryRun: true }, { pressure: 141_397 })
   const def = calls.defs.find((d) => d.name === 'session_rename')
@@ -289,7 +309,7 @@ const sessionToolsShim = {
 
 test('本机已有同名工具且接口耦合 → 本插件不注册，用对面那份', async () => {
   const { calls } = await load({ dryRun: true }, { pressure: 141_397, existing: sessionToolsShim })
-  assert.deepEqual(calls.registered, ['handoff_status', 'handoff_chains', 'chain_relink', 'handoff_now'])
+  assert.deepEqual(calls.registered, ['handoff_status', 'handoff_chains', 'chain_relink', 'handoff_now', 'handoff_wait'])
   const st = await calls.defs.find((d) => d.name === 'handoff_status').execute({ limit: 3 })
   assert.deepEqual(
     st.externalTools.map((r) => [r.tool, r.action]),
@@ -316,7 +336,7 @@ test('同名但接口对不上 → 也不注册（会撞），记 skip-conflict 
   )
   assert.deepEqual(
     calls.registered,
-    ['handoff_status', 'session_rename', 'handoff_chains', 'chain_relink', 'handoff_now'],
+    ['handoff_status', 'session_rename', 'handoff_chains', 'chain_relink', 'handoff_now', 'handoff_wait'],
     '只有对不上的那个不注册',
   )
   const st = await calls.defs.find((d) => d.name === 'handoff_status').execute({})
@@ -535,8 +555,8 @@ test('chain_relink 工具：把指错的一棒改回来，链立刻接上、并�
   assert.equal(onDisk.sessions['session-aaaa1111-1'].handoff.docPath, 'D:/handoff/a.md', '文档路径别丢')
 })
 
-test('handoff_now：模型主动交一次，文档 / 下一棒 / 归档 / 记边一次做完', async () => {
-  const { calls, home } = await load({ dryRun: false }, { pressure: 600_000 }) // 窗口 1M → 57.2%
+test('handoff_now：文档 / 下一棒 / 记边一次做完，归档等这一轮说完', async () => {
+  const { calls, handlers, home } = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 }) // 窗口 1M → 57.2%
   const def = calls.defs.find((d) => d.name === 'handoff_now')
   assert.ok(def, '要有 handoff_now')
 
@@ -551,13 +571,45 @@ test('handoff_now：模型主动交一次，文档 / 下一棒 / 归档 / 记边
   const doc = fs.readFileSync(out.docPath, 'utf8')
   assert.match(doc, /57\.2%/)
   assert.match(doc, /把 torch 主动交接做完/)
-  assert.ok(calls.archived.includes('session-old'), '旧会话要归档')
   assert.ok(calls.schedule.some((c) => c.op === 'create' && c.req?.target?.kind === 'new_once'))
 
   const st = JSON.parse(fs.readFileSync(path.join(home, 'storages', 'dsh-torch', 'state.json'), 'utf8'))
   assert.equal(st.sessions['session-old'].handoff.to, 'session-new', '边要记进 state')
   assert.ok(st.sessions['session-old'].handedAt, '要标已交接，别再被硬线起第二棒')
   assert.equal(st.lastHandoffTo, 'session-new')
+  assert.equal(st.pendingArchives['session-old'].to, 'session-new', '先记一笔待归档')
+
+  // 这一轮还没说完：不许归档（否则模型正在写的回话会被掐断）
+  await new Promise((done) => setTimeout(done, 30))
+  assert.deepEqual(calls.archived, [], '还在写这一轮时不该归档')
+
+  handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+  await new Promise((done) => setTimeout(done, 40))
+  assert.deepEqual(calls.archived, ['session-old'], '这一轮说完之后补归档')
+  const after = JSON.parse(fs.readFileSync(path.join(home, 'storages', 'dsh-torch', 'state.json'), 'utf8'))
+  assert.equal(after.pendingArchives['session-old'], undefined, '归档完就把这笔账销掉')
+})
+
+test('handoff_wait：旧会话还在跑就一直等，等它这一轮结束才返回', async () => {
+  const { calls, handlers } = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const now = calls.defs.find((d) => d.name === 'handoff_now')
+  const wait = calls.defs.find((d) => d.name === 'handoff_wait')
+  assert.ok(wait, '要有 handoff_wait')
+
+  // 新会话先接手（不传 sessionId：从 state 的交接边认出旧会话）
+  const out = await now.execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(out.to, 'session-new')
+
+  const started = Date.now()
+  const pending = wait.execute({ timeoutSeconds: 30 }, { agent: fakeAgent('session-new') })
+  await new Promise((done) => setTimeout(done, 150))
+  handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+  const res = await pending
+  assert.equal(res.ok, true, JSON.stringify(res))
+  assert.equal(res.sessionId, 'session-old', '默认等的是把这个会话交给我的那一棒')
+  assert.ok(res.waitedMs >= 100, '确实等了，不是立刻放行')
+  assert.ok(Date.now() - started >= 100)
+  assert.match(res.doc, /# 接力交接/, '等到了顺手把交接文档带回来')
 })
 
 test('handoff_now：没到 50% 拒绝（force 才放行）', async () => {

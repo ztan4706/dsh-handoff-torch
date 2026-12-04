@@ -164,6 +164,11 @@ export function apply(ctx, config = {}) {
     readHint: String(config.readHint || ''),
     // 到提醒线时给模型的那句“怎么写交接”，也由配置给（空 = 只说写交接）。
     handoffHint: String(config.handoffHint || ''),
+    // 1.0.1：旧会话不再在交接那一刻被归档。先记一笔「待归档」，等它这一轮说完、
+    // 状态转 idle 再动手——否则模型还在写着收尾的话，就被 stopActivity 掐断。
+    settleMs: Number(config.settleMs) >= 0 ? Number(config.settleMs) : 1500,
+    // 答应当这一轮结束后归档，但这轮迟迟不结束（崩了 / 卡住）时的兜底期限。
+    pendingTtlMs: Number(config.pendingTtlMs) > 0 ? Number(config.pendingTtlMs) : 10 * 60 * 1000,
   }
 
   const log = (...a) => {
@@ -188,12 +193,17 @@ export function apply(ctx, config = {}) {
   // 每条链自己的交接阈值（0.4.3）：{ [chainId]: { warnPercent, hardPercent, updatedAt } }
   // 没设过的链用 cordis.patch.yml 里的全局值——默认就是 55 / 60（窗口口径）。
   if (!state.chainSettings || typeof state.chainSettings !== 'object') state.chainSettings = {}
+  // 1.0.1：等这一轮结束后再归档的名单：{ [oldSessionId]: { to, at, docPath, deadline } }
+  if (!state.pendingArchives || typeof state.pendingArchives !== 'object') state.pendingArchives = {}
   // 分母统一成物理窗口：读到 contextWindow 之前先记最近一次的值，
   // 状态栏投影没有 agent 可问，只能吃这个缓存。
   let lastWindowTokens = 0
   let lastWarnPercent = cfg.warnPercent
   let lastHardPercent = cfg.hardPercent
   const recent = []
+  // 最近一次看到的 agent 状态（agent/status 事件喂）：idle / running。
+  // 拿它判断「旧会话这一轮说完了没有」；没记录过时再看它还在不在活列表里。
+  const agentStatus = new Map()
 
   function persist() {
     try {
@@ -379,6 +389,137 @@ export function apply(ctx, config = {}) {
       archivedCache = { at: now, ids: archivedCache.ids }
     }
     return archivedCache.ids
+  }
+
+  // ---------------------------------------------------------------- 等这一轮结束（1.0.1）
+  // 为什么不能当场归档：`handoff_now` 与硬线交接都发生在旧会话自己的 turn 里，
+  // 那一刻模型还在写收尾的话。带 stopActivity 归档 = 把它掐在半句上，
+  // 界面上只剩一句「tool call aborted」，收尾内容也没了。
+  // 现在的顺序：写文档 → 起下一棒 → 拷权限 → **记一笔待归档** →
+  // 等旧会话 agent/status 转 idle（或下一次 turn-stopping）→ 再归档（不带 stopActivity）。
+  const pendingTimers = new Map()
+  const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+
+  function pendingOf(sessionId) {
+    const id = String(sessionId || '')
+    return (id && state.pendingArchives?.[id]) || null
+  }
+
+  function invalidateArchivedCache() {
+    archivedCache = { at: 0, ids: archivedCache.ids }
+  }
+
+  /** 这个会话还在跑吗：有 agent/status 记录就信它，没记录就再看它还在不在活列表里。 */
+  function isSessionRunning(sessionId) {
+    const id = String(sessionId || '')
+    if (!id) return false
+    const known = agentStatus.get(id)
+    if (known === 'running') return true
+    if (known === 'idle') return false
+    try {
+      return Boolean(agents()?.get?.(id))
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * 交接完了没有：归档了 / 已不在活列表里 / 状态转 idle。
+   * `handoff_wait` 等的是这个，不是「文档写好了」——文档在起下一棒之前就写完了。
+   */
+  function sessionSettled(sessionId) {
+    const id = String(sessionId || '')
+    if (!id) return true
+    if (archivedSessionIds().has(id)) return true
+    if (pendingOf(id)) return false
+    return !isSessionRunning(id)
+  }
+
+  function clearPendingTimer(sessionId) {
+    const id = String(sessionId || '')
+    const t = pendingTimers.get(id)
+    if (!t) return
+    try {
+      clearTimeout(t)
+    } catch {
+      /* ignore */
+    }
+    pendingTimers.delete(id)
+  }
+
+  /** 延后一拍再归档：让这一次 turn-stopping 收干净，别在收尾函数里把回话撕掉。 */
+  function schedulePendingArchive(sessionId, delay = cfg.settleMs) {
+    const id = String(sessionId || '')
+    if (!pendingOf(id) || pendingTimers.has(id)) return
+    const t = setTimeout(() => {
+      pendingTimers.delete(id)
+      void archivePending(id).catch((err) => warn('延后归档失败：' + err.message))
+    }, Math.max(0, Number(delay) || 0))
+    if (typeof t?.unref === 'function') t.unref()
+    pendingTimers.set(id, t)
+  }
+
+  /**
+   * 归档一笔待归档。没跑完就不动（等下一次事件）；
+   * `force: true` 是兜底：这一轮迟迟不结束，别让旧会话永远挂在侧边栏。
+   */
+  async function archivePending(sessionId, opts = {}) {
+    const id = String(sessionId || '')
+    const p = pendingOf(id)
+    if (!p) return false
+    const force = opts.force === true
+    const why = String(opts.why || 'turn-finished')
+    if (archivedSessionIds().has(id)) {
+      delete state.pendingArchives[id]
+      persist()
+      return true
+    }
+    if (!force && isSessionRunning(id)) return false
+    try {
+      await archiveSessionVia(id, force)
+    } catch (err) {
+      // 有的宿主空闲时也要求 stopActivity 才肯归档；再试一次带它的。
+      try {
+        await archiveSessionVia(id, true)
+      } catch (err2) {
+        warn(`归档旧会话失败（${id}）：` + err2.message)
+        event({ kind: 'error', where: 'archive', sessionId: id, message: String(err2.message || err2) })
+        return false
+      }
+    }
+    delete state.pendingArchives[id]
+    persist()
+    invalidateArchivedCache()
+    event({ kind: 'archived', sessionId: id, to: p.to || null, why, afterTurn: why !== 'deadline' })
+    log(`旧会话这一轮说完了，已归档 ${id}${p.to ? ` → ${p.to}` : ''}（${why}）`)
+    return true
+  }
+
+  /** 兜底巡一遍：到期的强收；已经安静了的补归档；还在跑的留给事件。 */
+  function sweepPendingArchives() {
+    const now = Date.now()
+    for (const [id, p] of Object.entries(state.pendingArchives || {})) {
+      if (!p) continue
+      if (Number(p.deadline) > 0 && now > Number(p.deadline)) {
+        void archivePending(id, { force: true, why: 'deadline' }).catch((err) => warn('兜底归档失败：' + err.message))
+        continue
+      }
+      if (isSessionRunning(id)) continue
+      schedulePendingArchive(id, Math.min(cfg.settleMs, 500))
+    }
+  }
+
+  /** 谁把这一棒交给我的：state 里那条指向我的交接边。 */
+  function handoffSourceOf(sessionId) {
+    const me = String(sessionId || '')
+    if (!me) return null
+    let best = null
+    for (const [id, row] of Object.entries(state.sessions || {})) {
+      if (String(row?.handoff?.to || '') !== me) continue
+      const at = String(row?.handoff?.at || '')
+      if (!best || at > best.at) best = { sessionId: id, at, docPath: String(row.handoff.docPath || '') }
+    }
+    return best
   }
 
   // 每个会话的备注。文件不在就当空；解析失败也当空，别把面板带崩。
@@ -607,13 +748,14 @@ export function apply(ctx, config = {}) {
       return (
         `（dsh-torch：这个会话已到 **${pct}%**，动笔线 ${warnPercent}%，硬线 ${hardPercent}%。）\n\n` +
         '现在收尾：**完成手上这一轮**' + (hint ? ` → ${hint}` : '') + ' → **调 `handoff_now`**。\n' +
-        `它会写文档、起下一棒、记链路边、归档这个会话。**别手搓 \`schedule_create\`**——插件不认那条路，边记不上，硬线还会再起一棒。到 ${hardPercent}% 还没交，插件会自己来。` +
+        '它会写文档、起下一棒、记链路边；归档会**等你这一轮说完**再做，不会把你掐在半句上。' +
+        `**别手搓 \`schedule_create\`**——插件不认那条路，边记不上，硬线还会再起一棒。到 ${hardPercent}% 还没交，插件会自己来。` +
         (compactNote ? `\n${compactNote}` : '')
       )
     }
     return (
       `（dsh-torch：已到 **${pct}%**，过硬线 ${hardPercent}%。）\n\n` +
-      '交接由插件接管：文档、下一棒、权限继承、归档都会自动做。这个会话**不要再接新活**。'
+      '交接由插件接管：文档、下一棒、权限继承都会自动做；旧会话等这一轮结束后才归档。这个会话**不要再接新活**。'
     )
   }
 
@@ -781,15 +923,18 @@ export function apply(ctx, config = {}) {
     }
 
     if (newId && config.archiveOld !== false) {
-      try {
-        // 归档发生在旧会话自己的 turn-stopping 里，这时 turn 还活着：
-        // 不带 stopActivity 会被拒（真机实测 "the session is active (turn)"）。
-        await archiveSessionVia(sessionId, true)
-        event({ kind: 'archived', sessionId, to: newId })
-      } catch (err) {
-        warn('归档旧会话失败：' + err.message)
-        event({ kind: 'error', where: 'archive', sessionId, message: String(err.message || err) })
+      // 1.0.1：**不在这一轮里归档**。此刻还在旧会话自己的 turn 里（handoff_now 是工具调用，
+      // 硬线交接在 turn-stopping 里），带 stopActivity 归档会把模型正在写的回话掐断，
+      // 界面上只剩一句「tool call aborted」。记一笔待归档，等它这一轮说完再归档。
+      state.pendingArchives[sessionId] = {
+        to: newId,
+        at: iso(),
+        docPath,
+        deadline: Date.now() + cfg.pendingTtlMs,
       }
+      persist()
+      event({ kind: 'pending-archive', sessionId, to: newId, why: '等这一轮结束后归档' })
+      schedulePendingArchive(sessionId)
     }
 
     return { ok: Boolean(newId), docPath, to: newId }
@@ -816,6 +961,8 @@ export function apply(ctx, config = {}) {
     const agent = payload?.agent
     const sessionId = String(agent?.session?.id || '')
     if (!sessionId) return
+    // 1.0.1：这个会话说过要交接、但还欠一次归档 —— 它这一轮正在收尾，安排归档。
+    if (pendingOf(sessionId)) schedulePendingArchive(sessionId)
 
     const pressure = pressureOf(agent)
     const pct = percentOf(pressure, windowNow(pressure))
@@ -890,6 +1037,16 @@ export function apply(ctx, config = {}) {
 
   ctx.on('agent/turn-stopping', onTurnStopping)
 
+  // 1.0.1：旧会话这一轮说完了没有，`agent/status` 是准信（`idle` ⇄ `running`）。
+  // 收到 idle 就把欠着的那次归档补上——这是「不掐断旧会话」的关键一步。
+  ctx.on('agent/status', (payload) => {
+    const id = String(payload?.agent?.id || payload?.sessionId || '')
+    const status = String(payload?.status || '')
+    if (!id || !status) return
+    agentStatus.set(id, status)
+    if (status !== 'running' && pendingOf(id)) schedulePendingArchive(id)
+  })
+
   // ---------------------------------------------------------------- 注册闸门
   // 同名工具在宿主里重复注册会直接报错；而「谁已经提供过」取决于那台机装了什么插件
   // （有的环境自带同功能小插件，有的没有）。所以注册前先问 tools.get 一句：
@@ -948,6 +1105,7 @@ export function apply(ctx, config = {}) {
         eventsPath: EVENTS_FILE,
         recent: recent.slice(-limit),
         sessions: state.sessions,
+        pendingArchives: state.pendingArchives,
         externalTools,
         coupling,
         panel,
@@ -1018,6 +1176,12 @@ export function apply(ctx, config = {}) {
       if (!sessionId) throw new Error('session_archive: sessionId must not be empty')
       if (exec?.agent?.session?.id === sessionId) {
         throw new Error('session_archive: refusing to archive the calling session — hand over first, then archive from the new one')
+      }
+      // 1.0.1：插件一般已经在旧会话这一轮结束后把它归档了；接班 prompt 里的那一步是兜底，
+      // 对着一个已归档的会话再调一次不该报错（否则接手第一轮就红一次）。
+      if (archivedSessionIds().has(sessionId)) {
+        event({ kind: 'tool-archive', sessionId, via: 'already-archived' })
+        return { ok: true, archived: sessionId, via: 'already-archived' }
       }
       const via = await archiveSessionVia(sessionId, args.stopActivity !== false)
       event({ kind: 'tool-archive', sessionId, via })
@@ -1171,6 +1335,52 @@ export function apply(ctx, config = {}) {
       if (out.to) state.lastHandoffTo = out.to
       persist()
       return { ok: Boolean(out.to), docPath: out.docPath || '', to: out.to || '', pct }
+    },
+  })
+
+  // ---------------------------------------------------------------- 等旧会话收口（1.0.1）
+  // 新会话起来第一件事不该是「马上读文档 / 马上归档」，而是先等旧会话把这一轮说完。
+  // 不等的后果：旧会话的回话被掐断（界面上只剩一句 aborted），它想交代的收尾内容也一起没了。
+  reg({
+    name: 'handoff_wait',
+    description:
+      'Wait until the session that handed over has finished its current turn (its agent goes idle) and the plugin archived it. Call this FIRST after taking over — before reading the handoff document or archiving anything — so the old session is never cut off mid-turn. Defaults to the session whose handoff edge points at this one.',
+    parameters: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Old session id to wait for. Omit to use the session whose handoff points at this one.' },
+        timeoutSeconds: { type: 'number', description: 'Maximum wait in seconds (default 120, clamped to 3–600).' },
+        includeDoc: { type: 'boolean', description: 'Also return the handoff document text (default true).' },
+      },
+      additionalProperties: false,
+    },
+    output: TOOL_OUTPUT,
+    timeoutMs: 620_000,
+    isConcurrencySafe: () => true,
+    async execute(args = {}, exec) {
+      const me = String(exec?.agent?.session?.id || '')
+      const src = handoffSourceOf(me)
+      const target = String(args.sessionId || src?.sessionId || '').trim()
+      if (!target) return { ok: false, settled: false, error: '不知道等谁：传 sessionId（旧会话 id）' }
+      const seconds = Math.min(600, Math.max(3, Number(args.timeoutSeconds) || 120))
+      const started = Date.now()
+      while (!sessionSettled(target) && Date.now() - started < seconds * 1000) {
+        await sleep(500)
+      }
+      const waitedMs = Date.now() - started
+      const settled = sessionSettled(target)
+      const archived = archivedSessionIds().has(target)
+      const docPath = String(src?.docPath || pendingOf(target)?.docPath || '')
+      let doc = ''
+      if (args.includeDoc !== false && docPath) {
+        try {
+          doc = fs.readFileSync(docPath, 'utf8')
+        } catch {
+          /* 文档读不到不影响「等」本身 */
+        }
+      }
+      event({ kind: 'handoff-wait', sessionId: target, waitedMs, settled, archived })
+      return { ok: settled, sessionId: target, settled, archived, waitedMs, timedOut: !settled, docPath, doc }
     },
   })
 
@@ -1366,4 +1576,38 @@ export function apply(ctx, config = {}) {
   log(
     `已加载：分母 物理窗口（读不到时退回 ${cfg.budget}），${cfg.warnPercent}% 提醒 / ${cfg.hardPercent}% 交接${cfg.dryRun ? '（dryRun）' : ''}`,
   )
+
+  // 1.0.1：重启后可能还留着「等这一轮结束再归档」的账。
+  // 先巡一遍（进程已经被换掉 = 那几轮肯定早就结束了），之后每分钟兜一遍。
+  const sweepTimer = setInterval(() => {
+    try {
+      sweepPendingArchives()
+    } catch (err) {
+      warn('待归档巡检失败：' + err.message)
+    }
+  }, 60_000)
+  if (typeof sweepTimer?.unref === 'function') sweepTimer.unref()
+  const warmSweep = setTimeout(() => {
+    try {
+      sweepPendingArchives()
+    } catch {
+      /* ignore */
+    }
+  }, 4000)
+  if (typeof warmSweep?.unref === 'function') warmSweep.unref()
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      try {
+        clearInterval(sweepTimer)
+      } catch {
+        /* ignore */
+      }
+      try {
+        clearTimeout(warmSweep)
+      } catch {
+        /* ignore */
+      }
+      for (const id of [...pendingTimers.keys()]) clearPendingTimer(id)
+    })
+  }
 }

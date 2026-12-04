@@ -69,6 +69,7 @@ test('接班 prompt 压成三步，关键动作和底线还在', () => {
     pct: 70.2,
   })
   assert.match(p, /dsh-torch 接力/)
+  assert.match(p, /handoff_wait\(\{sessionId:'session-old'\}\)/, '第一件事是先等旧会话说完这一轮')
   assert.match(p, /session_rename\(\{title:'demo-chain'\}\)/)
   assert.match(p, /session_archive\(\{sessionId:'session-old'\}\)/)
   assert.match(p, /上一轮最后一段输出/)
@@ -98,7 +99,7 @@ test('planSteps 说得清「这一档会发生什么」', () => {
     'write-doc',
     'create-successor',
     'copy-permission',
-    'archive-old',
+    'archive-old (等这一轮结束后)',
   ])
 })
 

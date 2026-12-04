@@ -13,7 +13,7 @@
 | --- | --- |
 | 每轮收尾（`agent/turn-stopping`） | 读 `tokenMeter.contextPressure`，按**物理窗口**算百分比 |
 | ≥ warn（默认 50%） | 往本会话投一条提醒（同一会话只投一次）：收尾、写交接、调 `handoff_now` |
-| ≥ hard（默认 55%） | 写交接文档（旧会话 id / 上下文 / 预设 / 权限 / **上一轮最后一段输出** / 链路位置）→ 用 `schedule` 起 `new_once`（显式带 `agentPreset`）→ 等新会话出现 → 继承权限 → 归档旧会话 → 记 `events.jsonl` |
+| ≥ hard（默认 55%） | 写交接文档（旧会话 id / 上下文 / 预设 / 权限 / **上一轮最后一段输出** / 链路位置）→ 用 `schedule` 起 `new_once`（显式带 `agentPreset`）→ 等新会话出现 → 继承权限 → **等旧会话这一轮说完** → 归档旧会话 → 记 `events.jsonl` |
 
 百分比的分母是 provider 报的 `contextWindow`；读不到窗口时才退回配置里的 `budget`。
 界面上还会标出 DSH 自己的自动压缩线（`dsh-compaction-basic` 默认 `min(窗口×0.8, 窗口−256k−64k)`），
@@ -26,6 +26,9 @@
 - `handoff_now({reason?, summary?, force?, dryRun?})` —— **模型主动交接**：活停在干净的地方时调它，
   文档 / 下一棒 / 权限继承 / 定时任务改指 / 归档 / 记边一次做完。低于 warn 线或重复交要 `force: true`；
   `dryRun: true` 只写文档、不动作，验收用。
+- `handoff_wait({sessionId?, timeoutSeconds?, includeDoc?})` —— **新会话的第一步**：等旧会话把当前这一轮说完
+  （它的 agent 转 idle、插件归档它）再返回，顺手把交接文档正文带回来。不传 `sessionId` 就等「把这一棒交给我的那个会话」。
+  为的是不把还在写收尾内容的旧会话掐在半句上。
 - `chain_relink({from, to, note?})` —— 修链路：把某条会话的「下一棒」改指到别处。只在链断了（比如两个接班撞车）时用；
   认全 id 或 8 位短码；防环、防「一棒两个上一棒」。
 - `session_rename({title})` —— 改当前会话的标题。
@@ -60,6 +63,8 @@
     autoStart: true     # false = 到硬线只提醒，不起会话
     dryRun: false
     cooldownSeconds: 300
+    settleMs: 1500      # 旧会话这一轮结束后，隔多久再归档（别在收尾函数里撕掉回话）
+    pendingTtlMs: 600000 # 这一轮迟迟不结束时的兜底期限（到期强收）
     handoffDir: ''      # 空 = <DSH_HOME>/storages/dsh-torch/handoffs
     registryPath: ''    # 可选：接班 prompt 里提醒登记会话的那份表
     forcePermission: '' # 空 = 跟旧会话走
@@ -101,7 +106,10 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 ## 已知边界
 
 - 接班会话的权限**不能**在建会话时指定（宿主接口只有 `cwd` 和 `agentPreset`），所以是「建完再补」。
-- 归档旧会话在旧会话自己的 turn 里做，宿主要求带 `stopActivity`；不带会被拒。
+- 归档旧会话**不在**交接那一刻做：交接发生在旧会话自己的 turn 里，带 `stopActivity` 归档会把它正在写的回话掐断。
+  所以先记一笔待归档，等 `agent/status` 转 `idle`（或下一次 `turn-stopping`）再归档；`pendingArchives` 在 `handoff_status` 里能看到。
+- 旧会话如果在 `pendingTtlMs` 内一直不结束（崩溃/挂起），兜底会带 `stopActivity` 强收，事件里标 `why: deadline`。
+- 新会话应先调 `handoff_wait`：它只看「这一轮结束没有」，不看「文档写好了没有」——文档在起下一棒之前就写好了。
 - DSH 压缩线是按 `dsh-compaction-basic` 的默认参数算的展示值；profile 真改过压缩参数时以 DSH 为准。
 - 链路图不另存真相：`state.json` 里的交接边就是唯一来源，删了它历史就没了。
 
