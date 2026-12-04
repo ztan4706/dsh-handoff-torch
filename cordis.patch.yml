@@ -1,0 +1,17 @@
+# dsh-torch 的挂载行（模板）。
+# 真实配置写进 profile 的 cordis.patch.yml（`- id: dsh-torch` 覆盖），别提交令牌。
+- insert:
+    - id: dsh-torch
+      name: 'dsh-handoff-torch'
+      config:
+        enabled: true
+        budget: 500000      # 只在读不到 contextWindow 时当兜底分母
+        warnPercent: 50
+        hardPercent: 55
+        autoStart: true
+        dryRun: false
+        handoffDir: ''      # 空 = <DSH_HOME>/storages/dsh-torch/handoffs
+        registryPath: ''    # 可选：接班 prompt 里提醒登记会话的那份表
+        forcePermission: '' # 空 = 跟旧会话走
+        readHint: ''        # 可选：接班时先读什么（项目自己的启动约定）
+        handoffHint: ''     # 可选：提醒线里“怎么写交接”的那一句

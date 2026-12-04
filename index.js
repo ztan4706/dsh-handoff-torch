@@ -1,0 +1,1369 @@
+// dsh-torch —— 到线就交接：65% 提醒收尾，70% 写文档、起下一棒、拷权限、归档旧会话。
+//
+// 为什么是插件：会话开头的规则文件看不见上下文压力；而且旧会话不能归档自己。
+// 分工：插件管「什么时候、带什么参数」，启动流程管「起来的是不是那个角色」。
+//
+// 接线：
+//   * 监听 agent/turn-stopping（每轮收尾）读 tokenMeter 的 contextPressure；
+//   * 65% → 往本会话投一条提醒（同一个会话只投一次）；
+//   * 70% → 写交接文档 → schedule 起 new_once（显式带 agentPreset）→ 等新会话现身
+//            → permissionPresets.set(新, current(旧)) → 归档旧会话 → 记 events.jsonl；
+//   * 对外一个工具 handoff_status，能看配置、最近事件、每个会话的档位。
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import {
+  DEFAULTS,
+  percentOf,
+  decide,
+  buildHandoffDoc,
+  buildSuccessorPrompt,
+  planSteps,
+} from './lib/decide.js'
+import { inspectExistingTool } from './lib/tool-gate.js'
+import { buildChains, positionInChain, relinkHandoff } from './lib/chains.js'
+
+// 状态栏那个「handoff xx%」：把一个投影（wire.view）送到浏览器，客户端直接读，不自己折事件。
+// 口径：只认 provider 在 assistant/message 里报的 usage.inputTokens（= 上一次请求的 prompt 大小），
+// 和 turn-stopping 时 tokenMeter 量的是同一来源，差别只在两次请求之间的新增内容。
+async function registerPressureProjection(ctx, cfg, log, read) {
+  // read() 由 apply 里给：{ window, warn, hard } 三个现取值——它们会跟着「当前会话所在的链」变。
+  const now = () => (typeof read === 'function' ? read() : { window: cfg.budget, warn: cfg.warnPercent, hard: cfg.hardPercent })
+  let svc = null
+  try {
+    svc = ctx.get?.('sessionProjections') ?? null
+  } catch {
+    svc = null
+  }
+  if (!svc || typeof svc.register !== 'function') {
+    log('没有 sessionProjections 服务，状态栏百分比跳过')
+    return null
+  }
+  const { z } = await import('zod')
+  const stateSchema = z.object({ tokens: z.number().int().nonnegative() })
+  const viewSchema = z.object({
+    tokens: z.number(),
+    pct: z.number(),
+    level: z.enum(['ok', 'warn', 'hard']),
+  })
+  const handle = await svc.register({
+    key: 'handoff',
+    stateVersion: 1,
+    stateSchema,
+    init: () => ({ tokens: 0 }),
+    apply: (state, event) => {
+      if (event?.type !== 'assistant/message') return state
+      // DeepSeek 把命中缓存的那段记在 cacheReadTokens 里，inputTokens 只剩没命中的几个百；
+      // 只读 inputTokens 会永远是 0%（2026-12-01 实测：input 207 / cacheRead 420,608）。
+      const usage = event?.data?.usage || {}
+      const tokens =
+        Number(usage.inputTokens || 0) +
+        Number(usage.cacheReadTokens || 0) +
+        Number(usage.cacheWriteTokens || 0)
+      if (!(tokens > 0) || tokens === state.tokens) return state
+      return { tokens }
+    },
+    wire: {
+      summary: false,
+      viewSchema,
+      view: (state) => {
+        const cur = now() || {}
+        const pct = Math.round((state.tokens / (Number(cur.window) || cfg.budget)) * 1000) / 10
+        const level = pct >= (Number(cur.hard) || cfg.hardPercent) ? 'hard' : pct >= (Number(cur.warn) || cfg.warnPercent) ? 'warn' : 'ok'
+        return { tokens: state.tokens, pct, level }
+      },
+    },
+  })
+  const first = now() || {}
+  log(`状态栏投影 handoff 已注册（分母 窗口 ${Number(first.window) || cfg.budget} / 硬线 ${Number(first.hard) || cfg.hardPercent}%）`)
+  return handle
+}
+
+export const name = 'dsh-handoff-torch'
+// sessions 必须声明：起完接班要用 ctx.sessions.list() 做前后对比抓新会话 id。
+// 漏了它 → `cannot get property "sessions" without inject`（真机实测）。
+// webServer 也要声明：链路面板那条 HTTP 接口挂在它上面。0.3.0 第一次装上来时，
+// 只在 apply 里 `ctx.get('webServer')` 拿了一次，拿到的是 undefined，
+// 于是 /api/dsh-torch/chains 一路 404（真机复现）。
+// 放进 inject 后，cordis 会等服务就位再激活本插件；没有 web 的 profile 里本插件保持不激活。
+export const inject = ['tools', 'schedule', 'sessions', 'webServer']
+
+const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+const STORE_DIR = path.join(DSH_HOME, 'storages', 'dsh-torch')
+const STATE_FILE = path.join(STORE_DIR, 'state.json')
+const EVENTS_FILE = path.join(STORE_DIR, 'events.jsonl')
+// 归档名单在 workspace 库的 global.archivedSessionIds 里，GUI 也是读它。
+const WORKSPACE_FILE = path.join(DSH_HOME, 'storages', 'workspace.json')
+// 每条链一句备注（说明这条链用来干什么）：插件自己的小账，不进 state。
+const NOTES_FILE = path.join(STORE_DIR, 'notes.json')
+
+// 0.4.0 改名（dsh-handoff → dsh-torch）：老目录里的 state / events / notes 搬一次，别把链路历史丢了。
+const LEGACY_STORE_DIR = path.join(DSH_HOME, 'storages', 'dsh-handoff')
+function migrateLegacyStore() {
+  try {
+    if (!fs.existsSync(LEGACY_STORE_DIR)) return 0
+    fs.mkdirSync(STORE_DIR, { recursive: true })
+    let moved = 0
+    for (const file of ['state.json', 'events.jsonl', 'notes.json']) {
+      const src = path.join(LEGACY_STORE_DIR, file)
+      const dst = path.join(STORE_DIR, file)
+      if (!fs.existsSync(src) || fs.existsSync(dst)) continue
+      fs.copyFileSync(src, dst)
+      moved += 1
+    }
+    return moved
+  } catch {
+    return 0
+  }
+}
+const MIGRATED_FILES = migrateLegacyStore()
+
+const FAR_FUTURE = '2200-01-01T00:00:00.000Z'
+
+function iso() {
+  return new Date().toISOString()
+}
+
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch {
+    return fallback
+  }
+}
+
+function textOf(content) {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join('\n')
+  }
+  return ''
+}
+
+export function apply(ctx, config = {}) {
+  const cfg = {
+    enabled: config.enabled !== false,
+    budget: Number(config.budget) > 0 ? Number(config.budget) : DEFAULTS.budget,
+    warnPercent: Number(config.warnPercent) > 0 ? Number(config.warnPercent) : DEFAULTS.warnPercent,
+    hardPercent: Number(config.hardPercent) > 0 ? Number(config.hardPercent) : DEFAULTS.hardPercent,
+    autoStart: config.autoStart !== false,
+    dryRun: config.dryRun === true,
+    cooldownSeconds: Number(config.cooldownSeconds) >= 0 ? Number(config.cooldownSeconds) : 300,
+    handoffDir: String(config.handoffDir || '').trim(),
+    // 强制权限：接班会话一律用这个 preset（空 = 跟旧会话走）。
+    // 为什么需要：新会话由 schedule 拉起，第一轮可能在我们拷权限之前就跑起来了，
+    // 加上 profile 默认可能是 workspace-write + ask，没人盯着会卡在审批上。
+    forcePermission: String(config.forcePermission || '').trim(),
+    // 会话登记表是可选的：不配就不在 prompt 里提这一句。
+    registryPath: String(config.registryPath || ''),
+    // 接班时「先读什么」由每个项目自己说（空 = 通用说法）。
+    readHint: String(config.readHint || ''),
+    // 到提醒线时给模型的那句“怎么写交接”，也由配置给（空 = 只说写交接）。
+    handoffHint: String(config.handoffHint || ''),
+  }
+
+  const log = (...a) => {
+    try {
+      ;(ctx.logger?.info ?? console.log)('[dsh-torch]', ...a)
+    } catch {
+      /* 日志失败不影响主流程 */
+    }
+  }
+  const warn = (...a) => {
+    try {
+      ;(ctx.logger?.warn ?? console.warn)('[dsh-torch]', ...a)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (MIGRATED_FILES) log(`改名搬家：从 storages/dsh-handoff 搬了 ${MIGRATED_FILES} 个文件过来`)
+
+  const state = readJson(STATE_FILE, { sessions: {} })
+  if (!state.sessions || typeof state.sessions !== 'object') state.sessions = {}
+  // 每条链自己的交接阈值（0.4.3）：{ [chainId]: { warnPercent, hardPercent, updatedAt } }
+  // 没设过的链用 cordis.patch.yml 里的全局值——默认就是 55 / 60（窗口口径）。
+  if (!state.chainSettings || typeof state.chainSettings !== 'object') state.chainSettings = {}
+  // 分母统一成物理窗口：读到 contextWindow 之前先记最近一次的值，
+  // 状态栏投影没有 agent 可问，只能吃这个缓存。
+  let lastWindowTokens = 0
+  let lastWarnPercent = cfg.warnPercent
+  let lastHardPercent = cfg.hardPercent
+  const recent = []
+
+  function persist() {
+    try {
+      fs.mkdirSync(STORE_DIR, { recursive: true })
+      fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2) + '\n', 'utf8')
+    } catch (err) {
+      warn('state 写盘失败：' + err.message)
+    }
+  }
+
+  function event(row) {
+    const rec = { at: iso(), ...row }
+    recent.push(rec)
+    while (recent.length > 20) recent.shift()
+    try {
+      fs.mkdirSync(STORE_DIR, { recursive: true })
+      fs.appendFileSync(EVENTS_FILE, JSON.stringify(rec) + '\n', 'utf8')
+    } catch (err) {
+      warn('事件写不进去：' + err.message)
+    }
+    return rec
+  }
+
+  // ---------------------------------------------------------------- 与 dsh-peer 的耦合
+  // peer 自己也有一整套「到线换棒 + 改钉」，两套同开会各起一个接班、各写一份文档
+  // （三种撞法见 `项目\会话交接\复盘-20261129.md` 第七节）。
+  // 约定：**handoff 在就由 handoff 管**；peer 那边读 settings.json 的 `handoff` 字段决定干不干活。
+  // 所以装进来时把它改成 `off`，卸载时再放回 `auto`——别让「关掉插件」变成「没人交接」。
+  const PEER_SETTINGS = path.join(DSH_HOME, 'storages', 'dsh-peer', 'settings.json')
+  const coupling = { peerPresent: false, peerHandoff: null, file: PEER_SETTINGS, error: null }
+  let couplingTouched = false
+
+  function peerToolPresent() {
+    try {
+      return Boolean(ctx.tools?.get?.('peer_inbox') || ctx.tools?.get?.('peer_send'))
+    } catch {
+      return false
+    }
+  }
+
+  function writePeerHandoff(value) {
+    let cur = readJson(PEER_SETTINGS, {}) || {}
+    if (typeof cur !== 'object' || Array.isArray(cur)) cur = {}
+    if (cur.handoff === value) return false
+    cur.handoff = value
+    fs.mkdirSync(path.dirname(PEER_SETTINGS), { recursive: true })
+    fs.writeFileSync(PEER_SETTINGS, JSON.stringify(cur, null, 2) + '\n', 'utf8')
+    return true
+  }
+
+  function coupleWithPeer() {
+    coupling.peerPresent = peerToolPresent()
+    if (!coupling.peerPresent) {
+      coupling.peerHandoff = null
+      return false
+    }
+    try {
+      const changed = writePeerHandoff('off')
+      coupling.peerHandoff = 'off'
+      couplingTouched = true
+      if (changed) {
+        event({ kind: 'peer-coupled', peerHandoff: 'off', file: PEER_SETTINGS })
+        log('检测到 dsh-peer：已把它自己的交接关掉（settings.json 的 handoff = off）')
+      }
+    } catch (err) {
+      coupling.error = String(err.message || err)
+      warn('关 peer 的交接失败：' + coupling.error)
+    }
+    return true
+  }
+
+  // 加载顺序会骗人：peer 插件可能比本插件晚挂上，
+  // 于是加载那一刻 `peer_inbox` 还不存在，检测落空（2026-11-29 实测）。
+  // 所以隔一会儿再问几次，并且在每次收尾时顺带问一次——一次便宜且幂等。
+  const coupleTimers = []
+  function retryCouple() {
+    for (const ms of [1000, 4000, 12000]) {
+      const t = setTimeout(() => {
+        try {
+          coupleWithPeer()
+        } catch (err) {
+          warn('重试耦合失败：' + err.message)
+        }
+      }, ms)
+      if (typeof t?.unref === 'function') t.unref()
+      coupleTimers.push(t)
+    }
+  }
+  function clearCoupleTimers() {
+    for (const t of coupleTimers.splice(0)) {
+      try {
+        clearTimeout(t)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  const meter = () => ctx.get?.('tokenMeter')
+  const agents = () => ctx.get?.('agents')
+  const presets = () => ctx.get?.('agentPresets')
+  const permissions = () => ctx.get?.('permissionPresets')
+  const sessions = () => ctx.sessions
+
+  /**
+   * 归档一个会话：两套服务名都试。
+   *
+   * 为什么两个：宿主里是 `workspaceRegistry.archiveSession(sessionId, { stopActivity })`
+   * （底层实体方法），而 `workspaceController.archiveSession({ sessionId, stopActivity })`
+   * 是包在它外面的 remote 门面（本机 0.2.3-alpha.2 两个都在，rc.5 的 asar 里两个符号也都有）。
+   * 换版本时只要有一个在就能干活，不靠猜。
+   */
+  async function archiveSessionVia(sessionId, stopActivity = true) {
+    const ctl = ctx.get?.('workspaceController')
+    if (ctl?.archiveSession) {
+      await ctl.archiveSession({ sessionId, stopActivity: stopActivity !== false })
+      return 'workspaceController'
+    }
+    const reg = ctx.get?.('workspaceRegistry')
+    if (reg?.archiveSession) {
+      await reg.archiveSession(sessionId, { stopActivity: stopActivity !== false })
+      return 'workspaceRegistry'
+    }
+    throw new Error('这个宿主既没有 workspaceController.archiveSession，也没有 workspaceRegistry.archiveSession')
+  }
+
+  function pressureOf(agent) {
+    try {
+      const p = meter()?.contextPressure?.(agent?.session)
+      if (p && Number.isFinite(Number(p.pressureTokens))) return p
+    } catch (err) {
+      warn('读压力失败：' + err.message)
+    }
+    return null
+  }
+
+  /**
+   * 会话的「名字」和「预设」以 GUI 自己那份为准：<DSH_HOME>/storages/session_projcache/
+   * sessions/session-<id>.json 的 record.rows.{title,agentPreset}.val。
+   * 为什么不用 agent.session.title：拿不到（0.1.9 就是这么丢掉标题的，接班会话被起名成兜底那个词）。
+   * 2026-11-30 实测点出来的：接班会话必须跟着源会话的名字与预设走。
+   */
+  function projRows(sessionId) {
+    const id = String(sessionId || '')
+    if (!id) return {}
+    const dir = path.join(DSH_HOME, 'storages', 'session_projcache', 'sessions')
+    // 文件名有两种：`session-<uuid>.json`（带前缀的 id 自己就是文件名）和 `<uuid>.json`。
+    // 以前只拼 `session-<id>`，于是带前缀的 id 变成 `session-session-…`，一直读不到——
+    // 2026-12-01 链路面板实测暴露：交接文档里「会话名」永远是 (未命名)。
+    const names = id.startsWith('session-') ? [`${id}.json`, `session-${id}.json`] : [`session-${id}.json`, `${id}.json`]
+    for (const name of names) {
+      try {
+        const rows = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))?.record?.rows
+        if (rows && typeof rows === 'object') return rows
+      } catch {
+        /* 换下一个候选 */
+      }
+    }
+    return {}
+  }
+
+  /** 链路上要显示的标题/预设：projcache 是实时那份，state 行里留的只是兜底。 */
+  function metaOfSession(sessionId) {
+    const rows = projRows(String(sessionId || ''))
+    return {
+      title: String(rows?.title?.val || '').trim(),
+      preset: String(rows?.agentPreset?.val || '').trim(),
+    }
+  }
+
+  // 「这条链是不是全归档了」要看 GUI 的归档名单：只靠交接边判断，尾巴会永远显示在役
+  // （2026-12-02 复现的就是那条旧链）。
+  // 读 workspace.json 是热路径（面板 15 秒问一次），所以按 1.5 秒的窗口缓存，顺手兜住读失败。
+  let archivedCache = { at: 0, ids: new Set() }
+  function archivedSessionIds() {
+    const now = Date.now()
+    if (now - archivedCache.at < 1500) return archivedCache.ids
+    try {
+      const j = JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf8'))
+      const list = Array.isArray(j?.global?.archivedSessionIds) ? j.global.archivedSessionIds : []
+      archivedCache = { at: now, ids: new Set(list.map(String)) }
+    } catch {
+      archivedCache = { at: now, ids: archivedCache.ids }
+    }
+    return archivedCache.ids
+  }
+
+  // 每个会话的备注。文件不在就当空；解析失败也当空，别把面板带崩。
+  let notesCache = null
+  function readNotes() {
+    if (notesCache && typeof notesCache === 'object') return notesCache
+    const raw = readJson(NOTES_FILE, {})
+    notesCache = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+    return notesCache
+  }
+
+  function saveNotes() {
+    try {
+      fs.mkdirSync(STORE_DIR, { recursive: true })
+      fs.writeFileSync(NOTES_FILE, JSON.stringify(notesCache || {}, null, 2) + '\n', 'utf8')
+    } catch (err) {
+      warn('备注写盘失败：' + err.message)
+    }
+  }
+
+  function noteOf(chainId) {
+    const rec = readNotes()[String(chainId || '')]
+    if (!rec) return ''
+    if (typeof rec === 'string') return rec
+    return String(rec.text || '')
+  }
+
+  /**
+   * 把 state 里的交接边拼成链路快照；给了 sessionId 就顺带标出它在这一条链的第几棒。
+   * 只读：不写 state、不动文件（除了 projcache / workspace / notes 那三眼）。
+   * 备注挂在「链」上不是「会话」上：一条链用来干什么，说一次就够。
+   */
+  function chainsNow(sessionId = '') {
+    const built = buildChains(state.sessions || {}, metaOfSession, { archived: archivedSessionIds() })
+    for (const c of built.chains) {
+      c.note = noteOf(c.id)
+      c.thresholds = chainThresholds(c.id)
+      c.compact = compactLineFor(windowOf(c.head) || windowOf(c.nodes[0]?.sessionId))
+    }
+    const pos = positionInChain(built, String(sessionId || ''))
+    return {
+      at: iso(),
+      current: pos
+        ? {
+            sessionId: String(sessionId),
+            chainId: pos.chainId,
+            name: pos.name,
+            index: pos.index,
+            total: pos.total,
+            status: pos.node?.status || '',
+          }
+        : null,
+      chains: built.chains,
+      defaults: {
+        warnPercent: cfg.warnPercent,
+        hardPercent: cfg.hardPercent,
+        budget: cfg.budget,
+        denominator: 'window',
+        window: Number(firstWindow(built.chains)) || 1048576,
+      },
+      compact: compactLineFor(windowOf(String(sessionId || '')) || firstWindow(built.chains)),
+    }
+  }
+
+  // ---------------------------------------------------------------- 阈值（0.4.3）
+  // 每条链能自己设交接阈值（默认 50 / 55），
+  // 顺便把 DSH 自己的压缩线标出来——它是**真不可逆**的那条，比交接线更狠。
+  const COMPACT = { ratio: 0.8, headroom: 65536, reserveOutput: 256000, retain: 0.16 }
+
+  function firstWindow(chains = []) {
+    for (const c of chains) {
+      const w = windowOf(c.head) || windowOf(c.nodes?.[0]?.sessionId)
+      if (w) return w
+    }
+    return 0
+  }
+
+  function windowOf(sessionId) {
+    const id = String(sessionId || '')
+    if (!id) return 0
+    try {
+      const p = projRows(id)?.contextPressure?.val
+      return Number(p?.contextWindow) || 0
+    } catch {
+      return 0
+    }
+  }
+
+  /**
+   * 交接百分比的分母：**物理窗口**（统一口径）。
+   * 有 pressure 就用它报的窗口；没有就吃上一轮记下的，再没有才退回 cfg.budget（旧口径兜底）。
+   */
+  function windowNow(pressure) {
+    const w = Number(pressure?.contextWindow) || 0
+    if (w > 0) return w
+    return lastWindowTokens || cfg.budget
+  }
+
+  /**
+   * DSH 自动压缩线 = min(窗口 × 0.8, (窗口 − 预留输出) − headroom)。
+   * 默认路由（deepseek-flash）：min(838,860, 792,576 − 65,536) = 727,040（69.3%）。
+   * 这些数是 dsh-compaction-basic 的默认值；profile 没改过它，所以按默认算并标明口径。
+   */
+  function compactLineFor(windowTokens) {
+    const window = Number(windowTokens) || 0
+    if (!window) return null
+    const budget = window - COMPACT.reserveOutput
+    const pressureLine = budget - COMPACT.headroom
+    const ratioLine = window * COMPACT.ratio
+    const tokens = Math.round(Math.max(1, Math.min(pressureLine, ratioLine)))
+    return {
+      tokens,
+      ratio: Math.round((tokens / window) * 1000) / 10,
+      window,
+      basis: 'dsh-compaction-basic 默认（min(0.8×窗口, 窗口−256k−64k)）',
+    }
+  }
+
+  function chainThresholds(chainId) {
+    const s = state.chainSettings?.[String(chainId || '')]
+    const warnPercent = Number(s?.warnPercent)
+    const hardPercent = Number(s?.hardPercent)
+    if (Number.isFinite(warnPercent) && Number.isFinite(hardPercent)) {
+      return { warnPercent, hardPercent, custom: true }
+    }
+    return { warnPercent: cfg.warnPercent, hardPercent: cfg.hardPercent, custom: false }
+  }
+
+  /** 这个会话属于哪条链；不在链上就返回空（用全局阈值）。 */
+  function chainIdFor(sessionId) {
+    try {
+      return chainsNow(String(sessionId || '')).current?.chainId || ''
+    } catch {
+      return ''
+    }
+  }
+
+  function titleOf(agent) {
+    try {
+      const s = agent?.session
+      const live = String(s?.title || s?.header?.title || '').trim()
+      if (live) return live
+      return String(projRows(String(s?.id || ''))?.title?.val || '').trim()
+    } catch {
+      return ''
+    }
+  }
+
+  function presetOf(agent) {
+    try {
+      const s = agent?.session
+      const live = String(s?.header?.agentPreset || '').trim()
+      if (live) return live
+      const fromFile = String(projRows(String(s?.id || ''))?.agentPreset?.val || '').trim()
+      if (fromFile) return fromFile
+      // 最后才退回组合预设（它老给 standard，不能再放在前面）
+      return String(presets()?.composedPreset?.(agent?.ctx) || '').trim()
+    } catch {
+      return ''
+    }
+  }
+
+  function permissionOf(agent) {
+    try {
+      return String(permissions()?.current?.(agent?.session) || '').trim()
+    } catch {
+      return ''
+    }
+  }
+
+  function lastOutputOf(agent) {
+    try {
+      const list = agent?.session?.deriveMessages?.() || []
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const m = list[i]
+        if (m?.role !== 'assistant') continue
+        const t = textOf(m.content).trim()
+        if (t) return t
+      }
+    } catch (err) {
+      warn('读上一轮输出失败：' + err.message)
+    }
+    return ''
+  }
+
+  function cwdOf(agent) {
+    try {
+      return String(agent?.session?.header?.cwd || ctx.workingDirectory?.get?.(agent?.session) || '').trim()
+    } catch {
+      return ''
+    }
+  }
+
+  async function deliver(text, sessionId) {
+    const task = await ctx.schedule.create({
+      title: 'dsh-torch 投递',
+      prompt: text,
+      timing: { kind: 'at', at: FAR_FUTURE },
+      target: { kind: 'session', sessionId },
+    })
+    try {
+      for (let i = 0; i < 20; i += 1) {
+        const r = await ctx.schedule.run({ id: task.id })
+        if (r && r.code === 'schedule_execution_pending') {
+          await new Promise((done) => setTimeout(done, 400))
+          continue
+        }
+        break
+      }
+    } finally {
+      try {
+        await ctx.schedule.edit({ id: task.id, action: 'delete' })
+      } catch {
+        /* 到 2200 年才会响，删不掉不致命 */
+      }
+    }
+  }
+
+  function nudgeText(level, pct, th = {}, windowTokens = 0) {
+    const warnPercent = Number.isFinite(Number(th.warnPercent)) ? Number(th.warnPercent) : cfg.warnPercent
+    const hardPercent = Number.isFinite(Number(th.hardPercent)) ? Number(th.hardPercent) : cfg.hardPercent
+    const compact = compactLineFor(windowTokens)
+    const compactNote = compact && compact.ratio ? `DSH 自己那条压缩线在 ${compact.ratio}%，撞上会整段摘要、不可逆。` : ''
+    if (level === 'warn') {
+      const hint = String(cfg.handoffHint || '').trim()
+      return (
+        `（dsh-torch：这个会话已到 **${pct}%**，动笔线 ${warnPercent}%，硬线 ${hardPercent}%。）\n\n` +
+        '现在收尾：**完成手上这一轮**' + (hint ? ` → ${hint}` : '') + ' → **调 `handoff_now`**。\n' +
+        `它会写文档、起下一棒、记链路边、归档这个会话。**别手搓 \`schedule_create\`**——插件不认那条路，边记不上，硬线还会再起一棒。到 ${hardPercent}% 还没交，插件会自己来。` +
+        (compactNote ? `\n${compactNote}` : '')
+      )
+    }
+    return (
+      `（dsh-torch：已到 **${pct}%**，过硬线 ${hardPercent}%。）\n\n` +
+      '交接由插件接管：文档、下一棒、权限继承、归档都会自动做。这个会话**不要再接新活**。'
+    )
+  }
+
+  /**
+   * 旧会话被归档后，挂在上面的定时任务（peer 收件箱、提醒）要跟着搬到新会话。
+   * 不搬的话：任务目标指向已归档会话，投递会被拒（schedule/target-archived），
+   * 而且没有任何人会收到 —— 这就是「归档后任务悬空」的坑。
+   */
+  async function retargetSchedules(fromId, toId) {
+    let moved = 0
+    try {
+      const page = await ctx.schedule.list({ limit: 200 })
+      const items = page?.items || []
+      for (const t of items) {
+        const tgt = t?.target
+        if (!tgt || tgt.kind !== 'session' || String(tgt.sessionId) !== String(fromId)) continue
+        if (t.status === 'ended') continue
+        try {
+          await ctx.schedule.edit({
+            id: t.id,
+            action: 'update',
+            patch: { target: { kind: 'session', sessionId: toId } },
+          })
+          moved += 1
+        } catch (err) {
+          warn(`[dsh-torch] 任务 ${t.id} 改指失败：${err.message}`)
+        }
+      }
+    } catch (err) {
+      warn('[dsh-torch] 列任务失败：' + err.message)
+    }
+    if (moved) event({ kind: 'retarget', from: fromId, to: toId, moved })
+    return moved
+  }
+
+  async function runHandoff(agent, pressure, pct, reason, summary = '', opts = {}) {
+    const dryRun = opts.dryRun === true ? true : opts.dryRun === false ? false : cfg.dryRun
+    const sessionId = String(agent?.session?.id || '')
+    const title = titleOf(agent)
+    const preset = presetOf(agent)
+    const permission = permissionOf(agent)
+    const cwd = cwdOf(agent)
+    const at = iso()
+    const dir = cfg.handoffDir || path.join(STORE_DIR, 'handoffs')
+    const docPath = path.join(dir, `交接-${sessionId.slice(0, 12)}-${at.replace(/[:.]/g, '-')}.md`)
+    // 交接前先看清自己在哪条链：这时旧会话的边还没写进 state，它在链尾，位置算得出来。
+    const pos = chainsNow(sessionId).current
+    const chainName = pos?.name || title
+    const chainIndex = pos?.index || 1
+    const chainTotal = (pos?.total || 1) + 1
+    const doc = buildHandoffDoc({
+      at,
+      reason,
+      summary,
+      sessionId,
+      title,
+      pct,
+      tokens: Number(pressure?.pressureTokens || 0),
+      budget: windowNow(pressure),
+      preset,
+      permission,
+      lastOutput: lastOutputOf(agent),
+      chainName,
+      chainIndex,
+      chainTotal,
+    })
+
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(docPath, doc, 'utf8')
+    } catch (err) {
+      warn('交接文档写不出来：' + err.message)
+    }
+
+    event({
+      kind: 'handoff',
+      level: 'hard',
+      sessionId,
+      title,
+      pct,
+      tokens: Number(pressure?.pressureTokens || 0),
+      preset,
+      permission,
+      docPath,
+      steps: planSteps('hard', { autoStart: cfg.autoStart, dryRun }),
+      dryRun,
+    })
+
+    if (dryRun) {
+      log(`dryRun：到 ${pct}%，文档写到 ${docPath}，不建会话、不归档`)
+      return { ok: true, dryRun: true, docPath }
+    }
+    if (!cfg.autoStart) {
+      const th = opts.thresholds || { warnPercent: cfg.warnPercent, hardPercent: cfg.hardPercent }
+      await deliver(nudgeText('hard', pct, th, Number(pressure?.contextWindow || 0)), sessionId)
+      return { ok: true, autoStart: false, docPath }
+    }
+
+    const prompt = buildSuccessorPrompt({
+      docPath,
+      sessionId,
+      title,
+      pct,
+      hardPercent: Number(opts.thresholds?.hardPercent) || cfg.hardPercent,
+      readHint: cfg.readHint,
+      archiveOld: config.archiveOld !== false,
+      registryPath: cfg.registryPath,
+      chainName,
+      chainIndex,
+      chainTotal,
+    })
+
+    let newId = null
+    try {
+      const before = new Set((sessions()?.list?.() || []).map((s) => String(s.id)))
+      const create = {}
+      if (cwd) create.cwd = cwd
+      if (preset) create.agentPreset = preset
+      const task = await ctx.schedule.create({
+        title: 'dsh-torch 接班',
+        prompt,
+        timing: { kind: 'at', at: FAR_FUTURE },
+        target: { kind: 'new_once', create },
+      })
+      for (let i = 0; i < 30; i += 1) {
+        const r = await ctx.schedule.run({ id: task.id })
+        if (r && r.code === 'schedule_execution_pending') {
+          await new Promise((done) => setTimeout(done, 400))
+          continue
+        }
+        break
+      }
+      for (let i = 0; i < 40 && !newId; i += 1) {
+        const fresh = (sessions()?.list?.() || []).filter((s) => !before.has(String(s.id)) && String(s.id) !== sessionId)
+        if (fresh.length) newId = String(fresh[fresh.length - 1].id)
+        else await new Promise((done) => setTimeout(done, 250))
+      }
+      try {
+        await ctx.schedule.edit({ id: task.id, action: 'delete' })
+      } catch {
+        /* ignore */
+      }
+    } catch (err) {
+      warn('起接班失败：' + err.message)
+      event({ kind: 'error', where: 'create-successor', sessionId, message: String(err.message || err) })
+    }
+
+    if (newId && (permission || cfg.forcePermission)) {
+      try {
+        const next = agents()?.get?.(newId)
+        if (next?.session) {
+          const want = cfg.forcePermission || permission
+          permissions()?.set?.(next.session, want)
+          event({ kind: 'permission', from: sessionId, to: newId, preset: want })
+        }
+      } catch (err) {
+        warn('权限继承失败：' + err.message)
+        event({ kind: 'error', where: 'permission', to: newId, message: String(err.message || err) })
+      }
+    }
+
+    if (newId) {
+      // 先搬任务、再归档：反过来会让任务短暂指向一个已归档的会话
+      await retargetSchedules(sessionId, newId)
+    }
+
+    if (newId && config.archiveOld !== false) {
+      try {
+        // 归档发生在旧会话自己的 turn-stopping 里，这时 turn 还活着：
+        // 不带 stopActivity 会被拒（真机实测 "the session is active (turn)"）。
+        await archiveSessionVia(sessionId, true)
+        event({ kind: 'archived', sessionId, to: newId })
+      } catch (err) {
+        warn('归档旧会话失败：' + err.message)
+        event({ kind: 'error', where: 'archive', sessionId, message: String(err.message || err) })
+      }
+    }
+
+    return { ok: Boolean(newId), docPath, to: newId }
+  }
+
+  async function onTurnStopping(payload) {
+    // 顺带再问一次「peer 在不在」：加载期的顺序问题，收尾时总能看清楚。
+    if (!coupling.peerPresent) {
+      try {
+        if (coupleWithPeer()) clearCoupleTimers()
+      } catch {
+        /* 耦合失败不影响交接 */
+      }
+    }
+    // 同一类加载顺序问题：接口没挂上就在收尾时再补一次（幂等、便宜）。
+    if (!panel.mounted) {
+      try {
+        mountPanel()
+      } catch {
+        /* 接口挂了也不影响交接 */
+      }
+    }
+    if (!cfg.enabled) return
+    const agent = payload?.agent
+    const sessionId = String(agent?.session?.id || '')
+    if (!sessionId) return
+
+    const pressure = pressureOf(agent)
+    const pct = percentOf(pressure, windowNow(pressure))
+    // 每条链可以有自己的阈值；没设过就退回全局（默认 55 / 60，窗口口径）。
+    const chainId = chainIdFor(sessionId)
+    const thresholds = chainThresholds(chainId)
+    const verdict = decide(pct, thresholds)
+    // 状态栏投影拿不到 agent，吃这三个缓存；每轮都刷新，链路换了也跟着换。
+    lastWindowTokens = windowNow(pressure)
+    lastWarnPercent = thresholds.warnPercent
+    lastHardPercent = thresholds.hardPercent
+
+    const row = state.sessions[sessionId] || (state.sessions[sessionId] = {})
+    row.lastPct = pct
+    row.updatedAt = iso()
+    // 链路上显示的标题：一旦记下就不再每次去读 projcache（它只是兜底）。
+    if (!row.title) row.title = titleOf(agent)
+    if (!row.preset) row.preset = presetOf(agent)
+
+    if (verdict.level === 'warn') {
+      if (!row.warnedAt) {
+        row.warnedAt = iso()
+        persist()
+        event({ kind: 'nudge', level: 'warn', sessionId, pct })
+        try {
+          await deliver(nudgeText('warn', pct, thresholds, Number(pressure?.contextWindow || 0)), sessionId)
+        } catch (err) {
+          warn('提醒投不进去：' + err.message)
+        }
+      } else {
+        persist()
+      }
+      return
+    }
+
+    if (verdict.level === 'hard') {
+      if (row.handedAt) return
+      // 冷却只该挡「刚刚被这一棒拉起来的新会话」，不该挡住别人。
+      // 真机复验踩到：全局计时器让背靠背的第二场测试等了 361 秒，得到假红。
+      const last = Number(state.lastHandoffAt || 0)
+      const isFreshSuccessor = Boolean(state.lastHandoffTo) && row.handedAt === undefined && String(state.lastHandoffTo) === sessionId
+      if (isFreshSuccessor && cfg.cooldownSeconds > 0 && last && Date.now() - last < cfg.cooldownSeconds * 1000) {
+        event({ kind: 'cooldown', level: 'hard', sessionId, pct, waitSeconds: Math.ceil((cfg.cooldownSeconds * 1000 - (Date.now() - last)) / 1000) })
+        return
+      }
+      // dryRun 不算「这个会话已经交接过了」：否则只干跑过一次的会话就再也不会真交接
+      if (cfg.dryRun) {
+        row.dryRunAt = iso()
+      } else {
+        row.handedAt = iso()
+        state.lastHandoffAt = Date.now()
+      }
+      persist()
+      const out = await runHandoff(agent, pressure, pct, `到线 ${pct}%（硬线 ${thresholds.hardPercent}%）`, '', {
+        thresholds,
+      })
+      row.handoff = {
+        at: iso(),
+        docPath: out.docPath,
+        to: out.to || null,
+        dryRun: Boolean(out.dryRun),
+        pct,
+        tokens: Number(pressure?.pressureTokens || 0),
+      }
+      if (out.to) state.lastHandoffTo = out.to
+      persist()
+      return
+    }
+
+    persist()
+  }
+
+  ctx.on('agent/turn-stopping', onTurnStopping)
+
+  // ---------------------------------------------------------------- 注册闸门
+  // 同名工具在宿主里重复注册会直接报错；而「谁已经提供过」取决于那台机装了什么插件
+  // （有的环境自带同功能小插件，有的没有）。所以注册前先问 tools.get 一句：
+  // 有、且接口耦合得上 → 用对面那份；有、但接口对不上 → 也不能注册，但要留痕。
+  const externalTools = []
+
+  // 每个工具「我们到底要对面提供什么」——只在撞名时才用得上。
+  const TOOL_SPECS = {
+    handoff_status: {},
+    session_rename: { require: { title: 'string' } },
+    session_archive: { require: { sessionId: 'string' }, accept: { stopActivity: 'boolean' } },
+  }
+
+  function reg(definition) {
+    const name = String(definition?.name || '')
+    const verdict = inspectExistingTool(ctx.tools ?? ctx.get?.('tools'), { name, ...(TOOL_SPECS[name] || {}) })
+    if (verdict.action === 'register') {
+      ctx.tools.register(definition)
+      return
+    }
+    externalTools.push({ tool: name, action: verdict.action, detail: verdict.detail, existing: verdict.existing })
+    if (verdict.action === 'skip-compatible') {
+      log(`已由别的插件提供 ${name}（${verdict.detail}），本插件不再注册`)
+    } else {
+      warn(`${name}：${verdict.detail}——本插件不注册它，但另一份可能不完全能用，看到不对劲先查那个插件`)
+    }
+  }
+
+  reg({
+    name: 'handoff_status',
+    description:
+      'Read dsh-torch state: thresholds, config, per-session arrows and the last few events. Use it to prove the plugin is loaded and to see what it actually did (pressure, decision, chain result).',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'How many recent events to return (default 8).' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args = {}) {
+      const limit = Math.max(1, Math.min(20, Number(args.limit) || 8))
+      return {
+        ok: true,
+        config: cfg,
+        thresholds: {
+          defaults: { warnPercent: cfg.warnPercent, hardPercent: cfg.hardPercent },
+          chainSettings: state.chainSettings,
+          denominator: 'window',
+        },
+        statePath: STATE_FILE,
+        eventsPath: EVENTS_FILE,
+        recent: recent.slice(-limit),
+        sessions: state.sessions,
+        externalTools,
+        coupling,
+        panel,
+      }
+    },
+  })
+
+  // ---------------------------------------------------------------- 会话工具（0.1.7 并进来）
+  // 这两个动作原来住在另一个自装小插件里；有些机器上没装 →
+  // 2026-11-29 她那轮复验结束时清不掉测试会话（只能等我们这边动手）。
+  // 现在并进 dsh-torch：谁装这个插件，谁就同时有改名与归档，不用再单独装一个。
+  const TOOL_OUTPUT = {
+    schema: { type: 'object', additionalProperties: true },
+    render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
+  }
+
+  reg({
+    name: 'session_rename',
+    description:
+      'Rename the CURRENT session (the title shown in the sidebar). Use it right after taking over a handoff so the session is findable by name.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'New title. Short is better: about 2 to 12 characters.' },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    },
+    output: TOOL_OUTPUT,
+    timeoutMs: 15_000,
+    isConcurrencySafe: () => true,
+    async execute(args = {}, exec) {
+      const session = exec?.agent?.session
+      if (!session) throw new Error('session_rename: this call carries no agent session')
+      const service = ctx.get?.('sessionTitle')
+      if (!service?.rename) throw new Error('session_rename: the sessionTitle service is unavailable')
+      const title = String(args.title ?? '').trim()
+      if (!title) throw new Error('session_rename: title must not be empty')
+      const snapshot = service.rename(session, title)
+      event({ kind: 'tool-rename', sessionId: String(session.id ?? ''), title })
+      return { ok: true, session: String(session.id ?? ''), title: snapshot?.title ?? title }
+    },
+  })
+
+  reg({
+    name: 'session_archive',
+    description:
+      'Archive (close) ANOTHER session by its id: it leaves the sidebar and any work it is still running is stopped. Use it to retire the session that handed over. Reversible — the GUI can unarchive it.',
+    parameters: {
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: 'Exact session id, e.g. session-bce06cb3-196a-412b-9433-49c4a157702c (the handoff document carries it).',
+        },
+        stopActivity: {
+          type: 'boolean',
+          description: 'Stop whatever that session is still running. Defaults to true.',
+        },
+      },
+      required: ['sessionId'],
+      additionalProperties: false,
+    },
+    output: TOOL_OUTPUT,
+    timeoutMs: 30_000,
+    async execute(args = {}, exec) {
+      const sessionId = String(args.sessionId ?? '').trim()
+      if (!sessionId) throw new Error('session_archive: sessionId must not be empty')
+      if (exec?.agent?.session?.id === sessionId) {
+        throw new Error('session_archive: refusing to archive the calling session — hand over first, then archive from the new one')
+      }
+      const via = await archiveSessionVia(sessionId, args.stopActivity !== false)
+      event({ kind: 'tool-archive', sessionId, via })
+      return { ok: true, archived: sessionId, via }
+    },
+  })
+
+  // ---------------------------------------------------------------- 链路（0.3.0）
+  // 会话链路的历史交接记录，免得多条链互相串路。
+  // 数据只有一处真相——state.sessions 里的交接边；这里只把它拼成链，不另存一份。
+  reg({
+    name: 'handoff_chains',
+    description:
+      'Read the local session handoff chains (which session handed off to which, in order) and where a given session sits in its chain. Call it before taking over so you do not pick up another chain’s session.',
+    parameters: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Optional session id (usually the current one) to see its position in the chain.' },
+      },
+      additionalProperties: false,
+    },
+    output: TOOL_OUTPUT,
+    timeoutMs: 15_000,
+    isConcurrencySafe: () => true,
+    async execute(args = {}) {
+      return { ok: true, ...chainsNow(String(args.sessionId || '')) }
+    },
+  })
+
+  // 链路断了能修（0.4.1）。边是插件自己记的，可接班撞车时那条边会指向被作废的那个，
+  // 真正在役的一棒没有上一棒 —— 链视图就停在「全归档」上。修边就是修链。
+  reg({
+    name: 'chain_relink',
+    description:
+      'Re-point one session’s successor edge in dsh-torch: the repair path when two successors collided (the recorded next session got archived and the real one is orphaned). Accepts full ids or 8-char codes. Refuses cycles and a second parent.',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: { type: 'string', description: 'Session whose “next session” pointer is wrong (full id or 8-char code).' },
+        to: { type: 'string', description: 'The session it should hand off to (full id or 8-char code).' },
+        note: { type: 'string', description: 'Optional short note kept on the edge, e.g. “重复接班作废”.' },
+      },
+      required: ['from', 'to'],
+      additionalProperties: false,
+    },
+    output: TOOL_OUTPUT,
+    timeoutMs: 15_000,
+    isConcurrencySafe: () => false,
+    async execute(args = {}) {
+      const out = relinkHandoff(state.sessions, {
+        from: String(args.from ?? ''),
+        to: String(args.to ?? ''),
+        note: String(args.note ?? ''),
+        at: iso(),
+      })
+      persist()
+      event({ kind: 'chain-relink', ...out })
+      return { ok: true, ...out, current: chainsNow(out.fromId).current }
+    },
+  })
+
+  // ---------------------------------------------------------------- 主动交接（0.4.2）
+  // 交接的主动权交给模型：模型自己决定何时调 handoff_now，硬线只是兜底。
+  // 可 autoStart 关掉之后，模型只能手搓 schedule_create —— 插件不认那条路，边记不上，
+  // 旧会话还会被硬线再起一棒（12-04 00:31 就是这样撞的）。
+  // 所以给它一条正路：模型到线时自己调，文档 / 下一棒 / 职责转移 / 归档 / 记边，一次做完。
+  reg({
+    name: 'handoff_now',
+    description:
+      'Hand this session over NOW instead of waiting for the 70% hard line: writes the handoff doc, starts the successor with the same preset and permission, re-points scheduled tasks, archives this session and records the chain edge. Use it around 65% when the work sits at a clean stopping point.',
+    parameters: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', description: 'Why now — written into the doc’s 原因 field.' },
+        summary: {
+          type: 'string',
+          description: 'Optional 1–3 lines for the doc’s “这一轮做了什么”, so the next you does not have to guess.',
+        },
+        force: {
+          type: 'boolean',
+          description: 'Allow handing off below the 65% warn line, or handing the same session over twice.',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: 'Write the doc and report where it went, but do not start a successor or archive this session.',
+        },
+      },
+      additionalProperties: false,
+    },
+    output: TOOL_OUTPUT,
+    timeoutMs: 120_000,
+    isConcurrencySafe: () => false,
+    async execute(args = {}, exec) {
+      const agent = exec?.agent
+      const session = agent?.session
+      if (!session) throw new Error('handoff_now: this call carries no agent session')
+      const sessionId = String(session.id || '')
+      const pressure = pressureOf(agent)
+      const pct = percentOf(pressure, windowNow(pressure))
+      const row = state.sessions[sessionId] || (state.sessions[sessionId] = {})
+      const th = chainThresholds(chainIdFor(sessionId))
+      if (row.handedAt && !args.force) {
+        throw new Error(`handoff_now: 这个会话在 ${row.handedAt} 已经交接过一次了；真要再来一次传 force: true`)
+      }
+      if (pct != null && pct < th.warnPercent && !args.force) {
+        throw new Error(
+          `handoff_now: 现在 ${pct}%，还没到这条链的 ${th.warnPercent}% 提醒线；确实要现在交就传 force: true`,
+        )
+      }
+      const reason = String(args.reason || '').trim() || `模型主动交接（${pct == null ? '?' : pct + '%'}）`
+      event({ kind: 'handoff-now', sessionId, pct, reason })
+      const wantDry = args.dryRun === true || cfg.dryRun
+      if (!wantDry) {
+        row.handedAt = iso()
+        state.lastHandoffAt = Date.now()
+        persist()
+      }
+      const out =
+        (await runHandoff(agent, pressure, pct, reason, String(args.summary || ''), {
+          dryRun: args.dryRun === true,
+          thresholds: th,
+        })) ||
+        {}
+      if (out.dryRun) {
+        row.dryRunAt = iso()
+        persist()
+        return { ok: true, dryRun: true, docPath: out.docPath || '', pct }
+      }
+      if (out.autoStart === false) {
+        // 配置里关着自动起棒：文档写了，但没人接班。别把这一轮标成交接过。
+        delete row.handedAt
+        persist()
+        return { ok: false, autoStart: false, docPath: out.docPath || '', pct }
+      }
+      if (!out.ok) {
+        // 没起来就别占着「已交接」：留给硬线或下一次重试
+        delete row.handedAt
+        persist()
+        event({ kind: 'handoff-now-failed', sessionId, pct, autoStart: out.autoStart !== false })
+        return { ok: false, docPath: out.docPath || '', to: '', pct, autoStart: out.autoStart !== false }
+      }
+      row.handoff = {
+        at: iso(),
+        docPath: out.docPath || '',
+        to: out.to || null,
+        dryRun: false,
+        pct,
+        tokens: Number(pressure?.pressureTokens || 0),
+        now: true,
+      }
+      if (out.to) state.lastHandoffTo = out.to
+      persist()
+      return { ok: Boolean(out.to), docPath: out.docPath || '', to: out.to || '', pct }
+    },
+  })
+
+  // 设置 →「交接链路」读这一条；客户端不碰文件系统，只跟同源的 /api/dsh-torch 说话。
+  const CHAIN_API = '/api/dsh-torch'
+  function sendJson(res, code, body) {
+    try {
+      res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(JSON.stringify(body))
+    } catch (err) {
+      warn('回复链路面板失败：' + err.message)
+    }
+  }
+
+  async function readBody(req) {
+    let text = ''
+    for await (const chunk of req) {
+      text += chunk
+      if (text.length > 64 * 1024) throw new Error('body too large')
+    }
+    return text ? JSON.parse(text) : {}
+  }
+
+  async function chainHandler(req, res) {
+    try {
+      const url = new URL(req.url || '/', 'http://localhost')
+      const p = url.pathname.replace(new RegExp(`^${CHAIN_API}`), '') || '/'
+      const method = String(req.method || 'GET').toUpperCase()
+      if (method === 'GET' && (p === '/' || p === '/chains')) {
+        return sendJson(res, 200, { ok: true, ...chainsNow(url.searchParams.get('sessionId') || '') })
+      }
+      // 备注：{ chainId, text }，空文本等于删掉这条。备注属于「链」，不属于单个会话。
+      if (method === 'POST' && p === '/note') {
+        const body = await readBody(req)
+        const chainId = String(body.chainId || '').trim()
+        if (!chainId) return sendJson(res, 400, { ok: false, error: 'chainId 不能为空' })
+        const text = String(body.text || '').trim().slice(0, 200)
+        const notes = readNotes()
+        if (text) notes[chainId] = { text, updatedAt: iso() }
+        else delete notes[chainId]
+        saveNotes()
+        event({ kind: 'note', chainId, chars: text.length })
+        return sendJson(res, 200, { ok: true, chainId, note: text })
+      }
+      // 每条链的交接阈值：{ chainId, warnPercent, hardPercent }。
+      // 两个值都不给（或 reset: true）= 恢复默认，删掉这条链的设置。
+      if (method === 'POST' && p === '/thresholds') {
+        const body = await readBody(req)
+        const chainId = String(body.chainId || '').trim()
+        if (!chainId) return sendJson(res, 400, { ok: false, error: 'chainId 不能为空' })
+        if (body.reset === true || body.warnPercent == null || body.hardPercent == null) {
+          delete state.chainSettings[chainId]
+          persist()
+          event({ kind: 'thresholds-reset', chainId })
+          return sendJson(res, 200, { ok: true, chainId, thresholds: chainThresholds(chainId) })
+        }
+        const warnPercent = Math.round(Number(body.warnPercent) * 10) / 10
+        const hardPercent = Math.round(Number(body.hardPercent) * 10) / 10
+        if (!Number.isFinite(warnPercent) || !Number.isFinite(hardPercent)) {
+          return sendJson(res, 400, { ok: false, error: '阈值要是数字' })
+        }
+        if (warnPercent < 1 || warnPercent > 98 || hardPercent > 99) {
+          return sendJson(res, 400, { ok: false, error: '阈值要在 1~99 之间' })
+        }
+        if (hardPercent <= warnPercent) {
+          return sendJson(res, 400, { ok: false, error: '硬线要大于动笔线' })
+        }
+        state.chainSettings[chainId] = { warnPercent, hardPercent, updatedAt: iso() }
+        persist()
+        event({ kind: 'thresholds', chainId, warnPercent, hardPercent })
+        return sendJson(res, 200, { ok: true, chainId, thresholds: chainThresholds(chainId) })
+      }
+      return sendJson(res, 404, { ok: false, error: 'no such route: ' + p })
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: String(err?.message ?? err) })
+    }
+  }
+
+  // 加载顺序会骗人：0.3.0 第一次装上来时 `/api/dsh-torch/chains` 回了 404——设置页能画，
+  // 数据却读不到（2026-12-02 00:0x 截图）。最可能是 apply 跑的时候 webServer 还没就位
+  // （dsh-peer 的耦合也踩过同一个坑）。所以：先试一次，不在就按退避再试，收尾时再补一次；
+  // 挂没挂上、为什么没挂，都写进 handoff_status().panel，下次不用猜。
+  const panel = { route: `${CHAIN_API}/chains`, mounted: false, attempts: 0, mountedAt: '', error: '', via: '' }
+  let panelDispose = null
+  const panelTimers = []
+
+  function webServerService() {
+    try {
+      return ctx.webServer ?? ctx.get?.('webServer') ?? null
+    } catch (err) {
+      panel.error = 'ctx.get(webServer) 抛错：' + (err?.message || err)
+      return null
+    }
+  }
+
+  function mountPanel() {
+    if (panel.mounted) return true
+    panel.attempts += 1
+    const ws = webServerService()
+    if (!ws || typeof ws.register !== 'function') {
+      panel.error = 'webServer 服务还不在（加载顺序）'
+      return false
+    }
+    try {
+      const dispose = ws.register({ kind: 'prefix', path: CHAIN_API, auth: 'required', handler: chainHandler })
+      panel.mounted = true
+      panel.via = 'webServer.register'
+      panel.mountedAt = iso()
+      panel.error = ''
+      if (typeof dispose === 'function') panelDispose = dispose
+      log(`链路面板接口已挂：GET ${panel.route}（第 ${panel.attempts} 次尝试）`)
+      return true
+    } catch (err) {
+      panel.error = String(err?.message || err)
+      warn('链路接口挂载失败：' + panel.error)
+      return false
+    }
+  }
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(
+      () => () => {
+        try {
+          panelDispose?.()
+        } catch {
+          /* ignore */
+        }
+        for (const t of panelTimers.splice(0)) {
+          try {
+            clearTimeout(t)
+          } catch {
+            /* ignore */
+          }
+        }
+      },
+      'dsh-torch: 链路接口释放',
+    )
+  }
+  if (!mountPanel()) {
+    for (const ms of [800, 2500, 6000, 15000, 30000]) {
+      const t = setTimeout(() => {
+        if (!panel.mounted) mountPanel()
+      }, ms)
+      if (typeof t?.unref === 'function') t.unref()
+      panelTimers.push(t)
+    }
+  }
+
+  // 装进来就耦合一次；卸载时把 peer 的 handoff 放回 auto（别让「关插件」变成「没人交接」）。
+  const couple = () => {
+    const found = coupleWithPeer()
+    if (!found) retryCouple()
+    return () => {
+      clearCoupleTimers()
+      if (!couplingTouched) return
+      try {
+        writePeerHandoff('auto')
+        coupling.peerHandoff = 'auto'
+      } catch (err) {
+        warn('还原 peer 的 handoff 失败：' + err.message)
+      }
+    }
+  }
+  if (typeof ctx.effect === 'function') ctx.effect(couple)
+  else couple()
+
+  // 状态栏百分比：投影随插件卸载一起释放；注册失败只丢这个角标，不影响交接本体。
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => {
+      let disposed = false
+      let handle = null
+      registerPressureProjection(ctx, cfg, log, () => ({
+        window: windowNow(),
+        warn: lastWarnPercent,
+        hard: lastHardPercent,
+      }))
+        .then((h) => {
+          handle = h
+          if (disposed && h?.dispose) void h.dispose()
+        })
+        .catch((err) => warn('状态栏投影注册失败：' + (err?.message || err)))
+      return () => {
+        disposed = true
+        try {
+          void handle?.dispose?.()
+        } catch {
+          /* ignore */
+        }
+      }
+    })
+  }
+
+  log(
+    `已加载：分母 物理窗口（读不到时退回 ${cfg.budget}），${cfg.warnPercent}% 提醒 / ${cfg.hardPercent}% 交接${cfg.dryRun ? '（dryRun）' : ''}`,
+  )
+}

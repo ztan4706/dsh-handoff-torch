@@ -1,0 +1,109 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import { decide, percentOf, buildHandoffDoc, buildSuccessorPrompt, planSteps, DEFAULTS } from '../lib/decide.js'
+
+test('百分数：pressure ÷ 预算，一位小数', () => {
+  assert.equal(percentOf({ pressureTokens: 325_000 }, 500_000), 65)
+  assert.equal(percentOf({ pressureTokens: 350_000 }, 500_000), 70)
+  assert.equal(percentOf({ pressureTokens: 141_397 }, 500_000), 28.3)
+  assert.equal(percentOf({ pressureTokens: 0 }, 500_000), null)
+  assert.equal(percentOf(null, 500_000), null)
+  assert.equal(percentOf({ pressureTokens: 100 }, 0), null)
+})
+
+test('三档边界：49.9 不是提醒，50 是提醒，54.9 还是提醒，55 是硬线', () => {
+  assert.equal(decide(49.9).level, 'ok')
+  assert.equal(decide(50).level, 'warn')
+  assert.equal(decide(54.9).level, 'warn')
+  assert.equal(decide(55).level, 'hard')
+  assert.equal(decide(100).level, 'hard')
+  assert.equal(decide(null).level, 'unknown')
+})
+
+test('阈值可配：换成 50 / 60 立刻生效', () => {
+  assert.equal(decide(55, { warnPercent: 50, hardPercent: 60 }).level, 'warn')
+  assert.equal(decide(61, { warnPercent: 50, hardPercent: 60 }).level, 'hard')
+})
+
+test('交接文档带得动四样硬信息：旧会话、上下文、预设权限、上一轮原文', () => {
+  const doc = buildHandoffDoc({
+    at: '2026-11-29T10:40:00.000Z',
+    reason: '到线 70.2%（硬线 70%）',
+    sessionId: 'session-aaaa',
+    title: 'demo-chain',
+    pct: 70.2,
+    tokens: 351_000,
+    budget: 500_000,
+    preset: 'cordis',
+    permission: 'danger-full-access',
+    lastOutput: '这一段是上一轮最后说的话。',
+  })
+  assert.match(doc, /session-aaaa/)
+  assert.match(doc, /351,000 \/ 500,000 = 70\.2%/)
+  assert.match(doc, /cordis/)
+  assert.match(doc, /danger-full-access/)
+  assert.match(doc, /这一段是上一轮最后说的话。/)
+  assert.match(doc, /## 上一轮最后一段输出/)
+})
+
+test('读不到上一轮正文时，文档也不缺字段', () => {
+  const doc = buildHandoffDoc({ sessionId: 's1', pct: null, lastOutput: '' })
+  assert.match(doc, /读不到/)
+  assert.match(doc, /## 上一轮最后一段输出/)
+})
+
+test('主动交接：模型给的小结进「这一轮做了什么」，没给就留占位', () => {
+  const withSummary = buildHandoffDoc({ sessionId: 's1', pct: 66, summary: '- 修了 chain_relink\n- 发了 0.4.2' })
+  assert.match(withSummary, /- 修了 chain_relink/)
+  assert.doesNotMatch(withSummary, /插件不替你总结/)
+  const without = buildHandoffDoc({ sessionId: 's1', pct: 66 })
+  assert.match(without, /插件不替你总结/)
+})
+
+test('接班 prompt 压成三步，关键动作和底线还在', () => {
+  const p = buildSuccessorPrompt({
+    docPath: 'C:/x/交接.md',
+    sessionId: 'session-old',
+    title: 'demo-chain',
+    pct: 70.2,
+  })
+  assert.match(p, /dsh-torch 接力/)
+  assert.match(p, /session_rename\(\{title:'demo-chain'\}\)/)
+  assert.match(p, /session_archive\(\{sessionId:'session-old'\}\)/)
+  assert.match(p, /上一轮最后一段输出/)
+  assert.match(p, /挡路的才动/)
+  assert.doesNotMatch(p, /归档\.md/, '不配 registryPath 就不提登记表')
+})
+
+test('接班 prompt 的本地化钩子：readHint / registryPath 由配置注入', () => {
+  const p = buildSuccessorPrompt({
+    sessionId: 's-old',
+    title: 'demo',
+    pct: 55,
+    readHint: '读 AGENTS.md 的启动三样',
+    registryPath: 'docs/sessions.md',
+    hardPercent: 55,
+  })
+  assert.match(p, /读 AGENTS\.md 的启动三样/)
+  assert.match(p, /docs\/sessions\.md/)
+  assert.match(p, /硬线 55%/)
+})
+
+test('planSteps 说得清「这一档会发生什么」', () => {
+  assert.deepEqual(planSteps('ok'), [])
+  assert.deepEqual(planSteps('warn'), ['nudge: 提醒旧会话收尾并写交接'])
+  assert.deepEqual(planSteps('hard', { dryRun: true }), ['dryRun: 只写文档与日志，不起会话、不归档'])
+  assert.deepEqual(planSteps('hard', { autoStart: true, dryRun: false }), [
+    'write-doc',
+    'create-successor',
+    'copy-permission',
+    'archive-old',
+  ])
+})
+
+test('默认值与文档一致：分母窗口（预算只兜底）/ 50 / 55', () => {
+  assert.equal(DEFAULTS.budget, 500_000)
+  assert.equal(DEFAULTS.warnPercent, 50)
+  assert.equal(DEFAULTS.hardPercent, 55)
+})

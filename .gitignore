@@ -1,0 +1,14 @@
+# 依赖与系统文件
+node_modules/
+.DS_Store
+Thumbs.db
+
+# 打包产物
+*.tgz
+*.tar.gz
+dist/
+
+# 运行时数据
+storages/
+.env
+*.log

@@ -1,0 +1,110 @@
+# dsh-torch
+
+> 给 DeepSeek Harness 用的「会话接力」插件：上下文到线时提醒收尾、写交接文档、起下一棒、继承权限、归档旧会话，
+> 并把一棒接一棒的会话串成一条能回看的链。**传火炬，不是断掉重开。**
+
+规则写在文档里只是规则；接在宿主的 `agent/turn-stopping` 上，才是每次真的会执行的闸门。
+
+---
+
+## 它做什么
+
+| 触发 | 动作 |
+| --- | --- |
+| 每轮收尾（`agent/turn-stopping`） | 读 `tokenMeter.contextPressure`，按**物理窗口**算百分比 |
+| ≥ warn（默认 50%） | 往本会话投一条提醒（同一会话只投一次）：收尾、写交接、调 `handoff_now` |
+| ≥ hard（默认 55%） | 写交接文档（旧会话 id / 上下文 / 预设 / 权限 / **上一轮最后一段输出** / 链路位置）→ 用 `schedule` 起 `new_once`（显式带 `agentPreset`）→ 等新会话出现 → 继承权限 → 归档旧会话 → 记 `events.jsonl` |
+
+百分比的分母是 provider 报的 `contextWindow`；读不到窗口时才退回配置里的 `budget`。
+界面上还会标出 DSH 自己的自动压缩线（`dsh-compaction-basic` 默认 `min(窗口×0.8, 窗口−256k−64k)`），
+那条线撞上去会整段摘要、不可逆——所以交接线要留在它下面。
+
+## 工具
+
+- `handoff_status({limit})` —— 配置、阈值、每个会话的档位、最近 N 条事件、面板接口挂没挂上（`panel`）。**证明插件真的加载了。**
+- `handoff_chains({sessionId?})` —— 本机的交接链路：谁交给了谁、按顺序排开；传自己的 id 返回「你在第几棒」。
+- `handoff_now({reason?, summary?, force?, dryRun?})` —— **模型主动交接**：活停在干净的地方时调它，
+  文档 / 下一棒 / 权限继承 / 定时任务改指 / 归档 / 记边一次做完。低于 warn 线或重复交要 `force: true`；
+  `dryRun: true` 只写文档、不动作，验收用。
+- `chain_relink({from, to, note?})` —— 修链路：把某条会话的「下一棒」改指到别处。只在链断了（比如两个接班撞车）时用；
+  认全 id 或 8 位短码；防环、防「一棒两个上一棒」。
+- `session_rename({title})` —— 改当前会话的标题。
+- `session_archive({sessionId, stopActivity})` —— 归档另一个会话（可逆，GUI 能取消）；拒绝归档调用者自己。
+
+> 注册前会先问宿主：`ctx.tools.get(name)` 已经有同名的、且接口覆盖我们要用的字段，本插件就不再注册，
+> 用对面那份（结果在 `handoff_status().externalTools`）。两边都装同名工具也不会撞。
+
+## 交接链
+
+几条链可以同时活着（比如一条管依赖升级、一条管功能开发），各接各的棒。
+
+- 链路不另存一份：就是 `state.sessions[*].handoff.to` 拼出来的图（有环防护，缺行兜底）。
+- **对话区 tab「交接链」**：竖排时间线，在役在最上面；点一行打开那个会话；归档的会话会问「取消归档并打开？」。
+- 链名右边一条**备注**：这条链用来干什么。
+- 全归档的链默认收起，点表头展开。
+- 同一个板子也在 **设置 →「交接链路」**。
+- **每条链自己的交接阈值**：卡片里「收尾 / 硬线」两行，各带当前百分比对应的 Token；
+  「默认」按钮一键复位。存 `state.chainSettings[chainId]`，接口 `POST /api/dsh-torch/thresholds`。
+- 「上下文阈值解释」弹窗：三条线（收尾 / 硬线 / 压缩线）并列，说清分母是窗口、缓冲还剩多少。
+- 数据走同源 `GET /api/dsh-torch/chains`；客户端不碰文件系统。
+
+## 配置
+
+```yaml
+- id: dsh-torch
+  config:
+    enabled: true
+    budget: 500000      # 只在读不到 contextWindow 时当兜底分母
+    warnPercent: 50
+    hardPercent: 55
+    autoStart: true     # false = 到硬线只提醒，不起会话
+    dryRun: false
+    cooldownSeconds: 300
+    handoffDir: ''      # 空 = <DSH_HOME>/storages/dsh-torch/handoffs
+    registryPath: ''    # 可选：接班 prompt 里提醒登记会话的那份表
+    forcePermission: '' # 空 = 跟旧会话走
+    readHint: ''        # 可选：接班时先读什么（项目自己的启动约定）
+    handoffHint: ''     # 可选：提醒线里“怎么写交接”的那一句
+```
+
+`readHint` / `registryPath` / `handoffHint` 是给不同工作区留的钩子：插件本身不假设你有固定的启动文件、状态文件或某一份登记表，这些由配置说。
+
+## 装
+
+DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没有也能交接）。
+
+1. 把本目录放到任意位置（或 git clone 下来）。
+2. `~/.dsh/profiles/<profile>/node_modules/dsh-handoff-torch` 建 junction/symlink 指过去（`link:` 不会自己建）。
+3. profile 的 `package.json`：`dependencies` 加 `"dsh-handoff-torch": "link:<本目录>"`，`dsh.profile.bundles` 加一行。
+4. profile 的 `cordis.patch.yml` 加一条挂载（见上）。
+5. **重启 DSH**（插件模块按 URL 缓存，不重启不生效）。
+
+## 运行环境
+
+| 项 | 要求 | 说明 |
+| --- | --- | --- |
+| DSH | `>=0.2.2-rc.1 <0.3.0`（`engines.dsh`） | 低于下限宿主会拒绝加载；高于上限没验过 |
+| Node | `>=22`（`engines.node`） | 桌面版用它自带的 runtime，不用另装 |
+| Python | **不需要** | 纯 ESM，没有任何 Python 依赖 |
+| 外部服务 | **不需要** | 不连网、不起子进程；只跟宿主自己的 `tokenMeter` / `schedule` / `sessions` / `webServer` 说话 |
+| 平台 | Windows / macOS / Linux | 路径一律从 `DSH_HOME` 与配置取，没有写死的盘符 |
+
+## 它会写什么
+
+- `storages/dsh-torch/state.json` —— 每棒的百分比、交接边、每链阈值
+- `storages/dsh-torch/events.jsonl` —— 最近发生过什么
+- `storages/dsh-torch/notes.json` —— 链备注
+- `handoffDir` 下的交接文档（默认 `storages/dsh-torch/handoffs`）
+
+没有网络请求，没有遥测；除了 DSH 自己，不往别处写。
+
+## 已知边界
+
+- 接班会话的权限**不能**在建会话时指定（宿主接口只有 `cwd` 和 `agentPreset`），所以是「建完再补」。
+- 归档旧会话在旧会话自己的 turn 里做，宿主要求带 `stopActivity`；不带会被拒。
+- DSH 压缩线是按 `dsh-compaction-basic` 的默认参数算的展示值；profile 真改过压缩参数时以 DSH 为准。
+- 链路图不另存真相：`state.json` 里的交接边就是唯一来源，删了它历史就没了。
+
+## License
+
+MIT

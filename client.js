@@ -1,0 +1,661 @@
+// dsh-torch 客户端半端（浏览器侧，classic script，由 DSH 的模块加载器领走）。
+//
+// 三处挂载：
+//   1. 对话区 tab「交接链」（`conversation.view`，order 21）：看当前会话落在哪条链、第几棒。
+//   2. 设置 →「交接链路」：同一块板子，审计全部链。
+//   3. 状态栏角标（`conversation.composer.dock`）：读 host 送来的投影 `handoff`，显示离交接线多远。
+// 数据只走同源 `/api/dsh-torch`，客户端不碰文件系统、不折事件。
+window.__ModuleLoader__.load({
+  id: 'dsh-handoff-torch',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+
+    const API = '/api/dsh-torch'
+    const POLL_MS = 15000
+
+    const jfetch = async (p, init) => {
+      const res = await fetch(API + p, {
+        credentials: 'same-origin',
+        headers: { accept: 'application/json', ...(init?.body ? { 'content-type': 'application/json' } : {}) },
+        ...init,
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok) throw new Error((data && data.error) || 'HTTP ' + res.status)
+      return data
+    }
+    const jget = (p) => jfetch(p)
+    const jpost = (p, body) => jfetch(p, { method: 'POST', body: JSON.stringify(body || {}) })
+
+    // 竖排时间线：在役在最上面，往下越来越旧。
+    // 横排到十几棒就得左右拖，几十棒时一条线拖出去几屏；竖排跟聊天记录一样往下滚。
+    const CSS = `
+      [data-hoff-page]{display:flex;flex-direction:column;gap:12px;max-width:960px;padding:2px 2px 12px}
+      [data-hoff-tab]{box-sizing:border-box;height:100%;overflow:auto;padding:14px 16px 18px}
+      [data-hoff-top]{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+      [data-hoff-h]{font-size:11px;font-weight:600;letter-spacing:.04em;
+        color:var(--dsw-alias-label-tertiary,#9aa0a6)}
+      [data-hoff-note]{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,#9aa0a6)}
+      [data-hoff-btn]{padding:4px 9px;border-radius:7px;font:inherit;font-size:11.5px;cursor:pointer;
+        border:1px solid var(--dsw-alias-bg-layer-3,rgba(255,255,255,.16));
+        background:var(--dsw-alias-bg-layer-4,rgba(128,128,128,.14));color:inherit}
+      [data-hoff-card]{display:flex;flex-direction:column;gap:2px;padding:10px 12px 6px;border-radius:10px;
+        background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.08))}
+      [data-hoff-card][data-current="1"]{box-shadow:inset 0 0 0 1px rgba(47,158,95,.45)}
+      [data-hoff-list]{display:flex;flex-direction:column;gap:2px}
+      [data-hoff-head]{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-bottom:2px}
+      [data-hoff-head][data-clickable="1"]{cursor:pointer;user-select:none}
+      [data-hoff-caret]{flex:none;width:12px;color:var(--dsw-alias-label-tertiary,#9aa0a6);font-size:10px}
+      [data-hoff-name]{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary,inherit)}
+      [data-hoff-meta]{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+        font-size:11px;color:var(--dsw-alias-label-tertiary,#9aa0a6)}
+      [data-hoff-headnote]{display:flex;align-items:center;margin-left:auto;min-width:0;flex:0 1 260px}
+      [data-hoff-input]{box-sizing:border-box;width:100%;padding:3px 8px;border-radius:7px;font:inherit;
+        font-size:11.5px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.10));color:inherit;
+        border:1px solid transparent}
+      [data-hoff-input]:hover{border-color:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.14))}
+      [data-hoff-input]:focus{outline:none;border-color:var(--dsw-alias-accent,rgba(88,132,255,.5));
+        background:var(--dsw-alias-bg-layer-1,transparent)}
+      [data-hoff-rows]{display:flex;flex-direction:column}
+      [data-hoff-row]{display:grid;grid-template-columns:14px minmax(0,1fr);gap:8px;cursor:pointer;
+        padding:4px 6px 4px 0;border-radius:8px;align-items:center}
+      [data-hoff-row]:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.10))}
+      [data-hoff-railcol]{position:relative;display:flex;justify-content:center;align-self:stretch}
+      [data-hoff-railcol]:before{content:'';position:absolute;top:0;bottom:0;width:1px;
+        background:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.16))}
+      [data-hoff-row][data-first="1"] [data-hoff-railcol]:before{top:50%}
+      [data-hoff-row][data-last="1"] [data-hoff-railcol]:before{bottom:50%}
+      [data-hoff-dot]{position:relative;width:9px;height:9px;border-radius:50%;margin-top:0;align-self:center;
+        border:1.5px solid var(--dsw-alias-label-tertiary,#9aa0a6);
+        background:var(--dsw-alias-bg-layer-1,transparent);z-index:1}
+      [data-hoff-row][data-status="active"] [data-hoff-dot]{border-color:#2f9e5f;background:#2f9e5f;
+        box-shadow:0 0 0 3px rgba(47,158,95,.16)}
+      [data-hoff-row][data-status="handed"] [data-hoff-dot]{background:var(--dsw-alias-bg-layer-4,rgba(128,128,128,.35))}
+      [data-hoff-row][data-status="archived"] [data-hoff-dot]{opacity:.55}
+      [data-hoff-line]{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;min-width:0}
+      [data-hoff-code]{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;
+        font-weight:600;color:var(--dsw-alias-label-secondary,#c9ccd1)}
+      [data-hoff-row][data-status="active"] [data-hoff-code]{color:#2f9e5f}
+      [data-hoff-badge]{font-size:10.5px;padding:0 6px;border-radius:6px;
+        background:var(--dsw-alias-bg-layer-4,rgba(128,128,128,.14));color:var(--dsw-alias-label-secondary,#c9ccd1)}
+      [data-hoff-badge][data-tone="here"]{color:#2f9e5f;box-shadow:inset 0 0 0 1px rgba(47,158,95,.5)}
+      [data-hoff-links]{display:flex;gap:12px;flex-wrap:wrap;
+        font-size:11px;color:var(--dsw-alias-label-tertiary,#9aa0a6)}
+      [data-hoff-links] b{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+        font-weight:600;color:var(--dsw-alias-label-secondary,#c9ccd1)}
+      [data-hoff-empty]{font-size:12px;color:var(--dsw-alias-label-tertiary,#9aa0a6);
+        padding:10px 12px;border-radius:9px;background:var(--dsw-alias-bg-layer-4,rgba(128,128,128,.08))}
+      [data-hoff-msg]{font-size:11.5px;line-height:17px;padding:7px 9px;border-radius:8px;white-space:pre-wrap;
+        background:var(--dsw-alias-bg-layer-4,rgba(128,128,128,.10))}
+      [data-hoff-msg][data-tone="err"]{color:#d4553f}
+      [data-hoff-thr]{display:flex;flex-direction:column;gap:2px;padding:4px 0 8px;
+        font-size:11px;line-height:17px;color:var(--dsw-alias-label-tertiary,#9aa0a6)}
+      [data-hoff-thr-title]{color:var(--dsw-alias-label-secondary,#c9ccd1);font-weight:600}
+      [data-hoff-thr-row]{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+      [data-hoff-thr-label]{flex:none;min-width:36px}
+      [data-hoff-hint]{opacity:.82}
+      [data-hoff-thr-actions]{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:3px}
+      [data-hoff-help]{display:flex;flex-direction:column;gap:6px;font-size:11.5px;line-height:17px}
+      [data-hoff-help-row]{display:grid;grid-template-columns:76px minmax(0,1fr);gap:8px}
+      [data-hoff-help-k]{color:var(--dsw-alias-label-tertiary,#9aa0a6)}
+      [data-hoff-help-table]{display:flex;flex-direction:column;gap:3px;padding:7px 10px;border-radius:8px;
+        background:var(--dsw-alias-bg-layer-4,rgba(128,128,128,.10));
+        font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;
+        color:var(--dsw-alias-label-secondary,#c9ccd1)}
+      [data-hoff-num]{box-sizing:border-box;width:46px;padding:2px 6px;border-radius:6px;font:inherit;
+        font-size:11.5px;text-align:right;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.10));
+        color:inherit;border:1px solid transparent}
+      [data-hoff-num]:hover{border-color:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.14))}
+      [data-hoff-num]:focus{outline:none;border-color:var(--dsw-alias-accent,rgba(88,132,255,.5))}
+      [data-hoff-warn]{color:#d4553f}
+      [data-hoff-backdrop]{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.38);
+        display:flex;align-items:center;justify-content:center;padding:24px}
+      [data-hoff-dialog]{box-sizing:border-box;width:min(420px,100%);display:flex;flex-direction:column;gap:10px;
+        padding:16px;border-radius:12px;background:var(--dsw-alias-bg-layer-1,#24262a);
+        box-shadow:0 18px 48px rgba(0,0,0,.45)}
+      [data-hoff-dialog-title]{font-size:13.5px;font-weight:600;color:var(--dsw-alias-label-primary,inherit)}
+      [data-hoff-dialog-body]{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#c9ccd1)}
+      [data-hoff-dialog-actions]{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
+    `
+
+    const pad = (n) => String(n).padStart(2, '0')
+    const fmtAt = (iso) => {
+      if (!iso) return '-'
+      const d = new Date(iso)
+      if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16)
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+    }
+
+    // ------------------------------------------------------------ 状态栏角标
+    function HandoffPercent(props) {
+      let view
+      try {
+        view = typeof props.useProjection === 'function' ? props.useProjection('handoff') : undefined
+      } catch {
+        view = undefined
+      }
+      if (!view || typeof view.pct !== 'number') return null
+      const warn = view.level === 'warn' || view.level === 'hard'
+      return h(
+        'span',
+        {
+          title: `handoff 判定：${view.tokens} tokens（${view.pct}%）`,
+          style: {
+            fontSize: '12px',
+            lineHeight: '18px',
+            whiteSpace: 'nowrap',
+            opacity: warn ? 1 : 0.72,
+            fontWeight: warn ? 600 : 400,
+          },
+        },
+        `handoff ${view.pct}%`,
+      )
+    }
+
+    // ------------------------------------------------------------ 链上的一行（一个会话）
+    function ChainRow({ node, index, total, here, onActivate }) {
+      const when = node.status === 'active' ? '最后活动' : node.toCode ? '交出' : '归档'
+      return h(
+        'div',
+        {
+          'data-hoff-row': '',
+          'data-status': node.status,
+          'data-first': index === 0 ? '1' : undefined,
+          'data-last': index === total - 1 ? '1' : undefined,
+          title: `${node.sessionId}${node.title ? ` · ${node.title}` : ''}${node.status === 'archived' ? '（已归档）' : ''}`,
+          onClick: () => onActivate(node),
+        },
+        h('div', { 'data-hoff-railcol': '' }, h('span', { 'data-hoff-dot': '' })),
+        h(
+          'div',
+          { 'data-hoff-line': '' },
+          h('span', { 'data-hoff-code': '' }, node.code || node.sessionId),
+          here ? h('span', { 'data-hoff-badge': '', 'data-tone': 'here' }, '当前会话') : null,
+          h(
+            'span',
+            { 'data-hoff-meta': '' },
+            `${when} ${fmtAt(node.at)} · ${node.pct == null ? '-' : node.pct + '%'}`,
+          ),
+          h(
+            'span',
+            { 'data-hoff-links': '' },
+            h('span', {}, '交接自 ', node.fromCode ? h('b', {}, node.fromCode) : '-',
+              node.fromCode ? ` · ${fmtAt(node.fromAt)}` : ''),
+            h('span', {}, '交接给 ', node.toCode ? h('b', {}, node.toCode) : '-',
+              node.toCode ? ` · ${fmtAt(node.at)}` : ''),
+          ),
+        ),
+      )
+    }
+
+    function ArchivedDialog({ node, onClose, onUnarchive }) {
+      if (!node) return null
+      return h(
+        'div',
+        { 'data-hoff-backdrop': '', onClick: onClose },
+        h(
+          'div',
+          { 'data-hoff-dialog': '', onClick: (e) => e.stopPropagation() },
+          h('div', { 'data-hoff-dialog-title': '' }, '这个会话已经归档'),
+          h(
+            'div',
+            { 'data-hoff-dialog-body': '' },
+            `${node.code || node.sessionId}${node.title ? ` · ${node.title}` : ''} 已经归档，不能直接打开。`,
+            '取消归档会把它放回侧栏，然后自动打开这个会话。',
+          ),
+          h(
+            'div',
+            { 'data-hoff-dialog-actions': '' },
+            h('button', { 'data-hoff-btn': '', onClick: onClose }, '知道了'),
+            h('button', { 'data-hoff-btn': '', onClick: onUnarchive }, '取消归档并打开会话'),
+          ),
+        ),
+      )
+    }
+
+    // ------------------------------------------------------------ 链路板
+    function ChainsBoard({ sessionId, variant, openSession, unarchiveSession }) {
+      const [snap, setSnap] = React.useState({ loading: true, error: null, data: null })
+      const [dialogNode, setDialogNode] = React.useState(null)
+      const [openKeys, setOpenKeys] = React.useState(() => new Set())
+      const [helpOpen, setHelpOpen] = React.useState(false)
+
+      const load = React.useCallback(async () => {
+        try {
+          const q = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''
+          const data = await jget('/chains' + q)
+          setSnap({ loading: false, error: null, data })
+        } catch (err) {
+          setSnap((prev) => ({ loading: false, error: String(err?.message ?? err), data: prev.data }))
+        }
+      }, [sessionId])
+
+      React.useEffect(() => {
+        let alive = true
+        const run = () => {
+          if (alive) load()
+        }
+        run()
+        const timer = setInterval(run, POLL_MS)
+        return () => {
+          alive = false
+          clearInterval(timer)
+        }
+      }, [load])
+
+      const activate = (node) => {
+        if (node.status === 'archived') {
+          setDialogNode(node)
+          return
+        }
+        try {
+          openSession?.(node.sessionId)
+        } catch {
+          /* 打不开就算了，不炸整块板子 */
+        }
+      }
+
+      const unarchiveAndOpen = async () => {
+        const node = dialogNode
+        setDialogNode(null)
+        if (!node) return
+        try {
+          await unarchiveSession?.(node.sessionId)
+          setTimeout(() => {
+            try {
+              openSession?.(node.sessionId)
+            } catch {
+              /* ignore */
+            }
+            load()
+          }, 350)
+        } catch {
+          /* 取消归档失败：什么都不做，列表下一次轮询会自己回真值 */
+        }
+      }
+
+      const saveChainNote = async (chainId, text) => {
+        try {
+          await jpost('/note', { chainId, text })
+          load()
+        } catch {
+          /* 存不上就等下一轮轮询把原值读回来 */
+        }
+      }
+
+      const saveThresholds = async (chainId, vals) => {
+        await jpost('/thresholds', { chainId, ...vals })
+        load()
+      }
+
+      const data = snap.data
+      const chains = data && Array.isArray(data.chains) ? data.chains : []
+      const here = data && data.current ? data.current : null
+      const ordered = here
+        ? [...chains.filter((c) => c.id === here.chainId), ...chains.filter((c) => c.id !== here.chainId)]
+        : chains
+
+      const isTab = variant === 'tab'
+
+      return h(
+        'div',
+        isTab ? { 'data-hoff-tab': '' } : { 'data-hoff-page': '' },
+        h(
+          'div',
+          { 'data-hoff-top': '' },
+          h('div', { 'data-hoff-h': '' }, isTab ? '交接链' : '交接链路'),
+          h('div', { 'data-hoff-note': '' }, '在役在最上面；点一行打开那个会话；链名右边能写备注；每条链能单独设交接阈值。'),
+          h('button', { 'data-hoff-btn': '', onClick: load }, snap.loading ? '读取中…' : '刷新'),
+          h('button', { 'data-hoff-btn': '', onClick: () => setHelpOpen(true) }, '上下文阈值解释'),
+        ),
+        snap.error
+          ? h(
+              'div',
+              { 'data-hoff-msg': '', 'data-tone': 'err' },
+              `读不到链路：${snap.error}` +
+                (String(snap.error).includes('404')
+                  ? '\n接口没挂上——宿主侧没注册 /api/dsh-torch，重启后还在就查 handoff_status().panel。'
+                  : ''),
+            )
+          : null,
+        ordered.length === 0
+          ? h(
+              'div',
+              { 'data-hoff-empty': '' },
+              snap.loading ? '读取中…' : '还没有接力记录——第一次交接之后，这里会出一条链。',
+            )
+          : h('div', { 'data-hoff-list': '' }, ordered.map((c) => {
+              const rows = [...c.nodes].reverse() // 新→旧：在役在最上面
+              const collapsed = !c.active && !openKeys.has(c.id)
+              const toggle = () => {
+                const next = new Set(openKeys)
+                if (next.has(c.id)) next.delete(c.id)
+                else next.add(c.id)
+                setOpenKeys(next)
+              }
+              return h(
+                'div',
+                { 'data-hoff-card': '', key: c.id, 'data-current': here && c.id === here.chainId ? '1' : '0' },
+                h(
+                  'div',
+                  { 'data-hoff-head': '', 'data-clickable': c.active ? '0' : '1', onClick: c.active ? undefined : toggle },
+                  c.active ? null : h('span', { 'data-hoff-caret': '' }, collapsed ? '▸' : '▾'),
+                  h('span', { 'data-hoff-name': '' }, c.name),
+                  h('span', { 'data-hoff-meta': '' }, `${c.nodes.length} 棒 · 最近 ${fmtAt(c.updatedAt)}`),
+                  h(
+                    'div',
+                    { 'data-hoff-headnote': '', onClick: (e) => e.stopPropagation(), onMouseDown: (e) => e.stopPropagation() },
+                    h(ChainNote, { chain: c, onSave: saveChainNote }),
+                  ),
+                ),
+                collapsed
+                  ? null
+                  : h(ChainThresholds, {
+                      chain: c,
+                      windowTokens: data?.compact?.window || data?.defaults?.window,
+                      defaults: data?.defaults,
+                      onSave: saveThresholds,
+                    }),
+                collapsed
+                  ? null
+                  : h(
+                      'div',
+                      { 'data-hoff-rows': '' },
+                      rows.map((n, i) =>
+                        h(ChainRow, {
+                          key: n.sessionId,
+                          node: n,
+                          index: i,
+                          total: rows.length,
+                          here: n.sessionId === sessionId,
+                          onActivate: activate,
+                        }),
+                      ),
+                    ),
+              )
+            })),
+        h(ArchivedDialog, { node: dialogNode, onClose: () => setDialogNode(null), onUnarchive: unarchiveAndOpen }),
+        h(ThresholdHelpDialog, { open: helpOpen, onClose: () => setHelpOpen(false), data }),
+      )
+    }
+
+    // 备注属于链：一条链用来干什么，说一次就够。
+    function ChainNote({ chain, onSave }) {
+      const [draft, setDraft] = React.useState(chain.note || '')
+      const [editing, setEditing] = React.useState(false)
+      React.useEffect(() => {
+        if (!editing) setDraft(chain.note || '')
+      }, [chain.note, editing])
+      const commit = () => {
+        setEditing(false)
+        const text = draft.trim().slice(0, 200)
+        if (text === (chain.note || '')) return
+        onSave?.(chain.id, text)
+      }
+      return h('input', {
+        'data-hoff-input': '',
+        value: draft,
+        maxLength: 200,
+        placeholder: '备注：这条链用来干什么',
+        onChange: (e) => setDraft(e.target.value),
+        onFocus: () => setEditing(true),
+        onBlur: commit,
+        onKeyDown: (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            e.currentTarget.blur()
+          } else if (e.key === 'Escape') {
+            setDraft(chain.note || '')
+            e.currentTarget.blur()
+          }
+        },
+      })
+    }
+
+    // 每条链自己的交接阈值：默认吃全局，改过就单独存。
+    // 同格顺带标 DSH 自己的压缩线——那条撞上不可逆，比交接线更该被看见。
+    // 「为什么 55% = 57 万」的防呆弹窗：分母统一成物理窗口，三条线一张表说清。
+    function ThresholdHelpDialog({ open, onClose, data }) {
+      if (!open) return null
+      const warnPct = Number(data?.defaults?.warnPercent) || 50
+      const hardPct = Number(data?.defaults?.hardPercent) || 55
+      const win = Number(data?.compact?.window) || 1048576
+      const compactTokens = Number(data?.compact?.tokens) || 727040
+      const fmt = (n) => Math.round(n).toLocaleString('en-US')
+      const pctOfWin = (n) => ((n / win) * 100).toFixed(1)
+      const warnTok = (win * warnPct) / 100
+      const hardTok = (win * hardPct) / 100
+      const over70 = (win * 70) / 100
+      const over65 = (win * 65) / 100
+      const row = (k, v) =>
+        h('div', { 'data-hoff-help-row': '' }, h('span', { 'data-hoff-help-k': '' }, k), h('span', {}, v))
+      return h(
+        'div',
+        { 'data-hoff-backdrop': '', onClick: onClose },
+        h(
+          'div',
+          {
+            'data-hoff-dialog': '',
+            style: { width: 'min(560px,100%)' },
+            onClick: (e) => e.stopPropagation(),
+          },
+          h(
+            'div',
+            { 'data-hoff-dialog-title': '' },
+            `为什么 ${warnPct}% 对应 ${fmt(warnTok)} Token？`,
+          ),
+          h(
+            'div',
+            { 'data-hoff-dialog-body': '' },
+            `分母只有一个：物理窗口（${fmt(win)}）。右上角的百分比、这里的阈值、DSH 的压缩线，全用这一个分母，可以直接比大小。`,
+          ),
+          h(
+            'div',
+            { 'data-hoff-help': '' },
+            h(
+              'div',
+              { 'data-hoff-help-table': '' },
+              h('div', {}, `收尾    ${warnPct}% × ${fmt(win)} = ${fmt(warnTok)}    离压缩线还差 ${fmt(compactTokens - warnTok)}`),
+              h('div', {}, `硬线    ${hardPct}% × ${fmt(win)} = ${fmt(hardTok)}    离压缩线还差 ${fmt(compactTokens - hardTok)}`),
+              h('div', {}, `压缩线  ${fmt(compactTokens)}（${pctOfWin(compactTokens)}%）  撞上就整段摘要，不可逆`),
+            ),
+            row(
+              '为不上到 70',
+              `70% × 窗口 = ${fmt(over70)}，已经越过压缩线；65% = ${fmt(over65)}，离压缩线只剩 ${fmt(compactTokens - over65)}，写交接时读一个大文件就可能跳过去。`,
+            ),
+            row(
+              `${warnPct} 和 ${hardPct} 之间`,
+              `${fmt(hardTok - warnTok)} token（${hardPct - warnPct}%）就是收尾缓冲：写完交接、点着下一棒，实测吃掉 1~2 万。`,
+            ),
+            row('换模型/换窗口', '分母跟着 provider 报的窗口走：窗口变小，同样的百分比对应的 token 也跟着变小，不会失配。'),
+            row('链上自己改', '改的百分比，分母同样是物理窗口；DSH 压缩线只用来对照，不参与判定。'),
+          ),
+          h(
+            'div',
+            { 'data-hoff-dialog-actions': '' },
+            h('button', { 'data-hoff-btn': '', onClick: onClose }, '知道了'),
+          ),
+        ),
+      )
+    }
+
+    function ChainThresholds({ chain, windowTokens, defaults, onSave }) {
+      // 宿主还没重启时 /chains 里没有 thresholds / compact：退回全局默认值，按钮照常能点（会报 404）。
+      const th = {
+        warnPercent: Number(chain.thresholds?.warnPercent ?? defaults?.warnPercent ?? 50),
+        hardPercent: Number(chain.thresholds?.hardPercent ?? defaults?.hardPercent ?? 55),
+        custom: Boolean(chain.thresholds?.custom),
+      }
+      const [warnPct, setWarnPct] = React.useState(String(th.warnPercent))
+      const [hardPct, setHardPct] = React.useState(String(th.hardPercent))
+      const [editing, setEditing] = React.useState(false)
+      const [msg, setMsg] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+
+      React.useEffect(() => {
+        if (editing) return
+        setWarnPct(String(Number(chain.thresholds?.warnPercent ?? defaults?.warnPercent ?? 50)))
+        setHardPct(String(Number(chain.thresholds?.hardPercent ?? defaults?.hardPercent ?? 55)))
+      }, [
+        chain.thresholds?.warnPercent,
+        chain.thresholds?.hardPercent,
+        defaults?.warnPercent,
+        defaults?.hardPercent,
+        editing,
+      ])
+
+      const warnNum = Number(warnPct)
+      const hardNum = Number(hardPct)
+      const valid =
+        Number.isFinite(warnNum) && Number.isFinite(hardNum) && warnNum >= 1 && warnNum < hardNum && hardNum <= 99
+      const dirty = warnNum !== th.warnPercent || hardNum !== th.hardPercent
+
+      const run = async (vals) => {
+        setBusy(true)
+        setMsg('')
+        try {
+          await onSave?.(chain.id, vals)
+          setEditing(false)
+        } catch (err) {
+          setMsg(String(err?.message ?? err))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const compact = chain.compact
+      // 分母统一成物理窗口：Token 数就是「窗口 × 百分比」。
+      const winTokens = Number(windowTokens) || Number(compact?.window) || Number(defaults?.window) || 1048576
+      const fmtTok = (pct) => (Number.isFinite(pct) ? Math.round((winTokens * pct) / 100).toLocaleString('en-US') : '-')
+      const hardTokens = (winTokens * hardNum) / 100
+      const overCompact = compact && hardTokens > compact.tokens
+      const pctInput = (value, setValue, min, max, title) =>
+        h('input', {
+          'data-hoff-num': '',
+          type: 'number',
+          min,
+          max,
+          step: 1,
+          value,
+          title,
+          onChange: (e) => {
+            setEditing(true)
+            setValue(e.target.value)
+          },
+        })
+
+      return h(
+        'div',
+        { 'data-hoff-thr': '', onClick: (e) => e.stopPropagation(), onMouseDown: (e) => e.stopPropagation() },
+        h('div', { 'data-hoff-thr-title': '' }, '交接阈值：'),
+        h(
+          'div',
+          { 'data-hoff-thr-row': '' },
+          h('span', { 'data-hoff-thr-label': '' }, '收尾：'),
+          pctInput(warnPct, setWarnPct, 1, 98, '收尾线：到这里模型开始判断并填写交接内容'),
+          h('span', {}, ` %，约 ${fmtTok(warnNum)} Token`),
+          h('span', { 'data-hoff-hint': '' }, '（到这里模型开始判断并填写交接内容）'),
+        ),
+        h(
+          'div',
+          { 'data-hoff-thr-row': '' },
+          h('span', { 'data-hoff-thr-label': '' }, '硬线：'),
+          pctInput(hardPct, setHardPct, 2, 99, '硬线：极限阈值，插件会强制进行交接'),
+          h('span', {}, ` %，约 ${fmtTok(hardNum)} Token`),
+          h('span', { 'data-hoff-hint': '' }, '（极限阈值，插件会强制进行交接）'),
+        ),
+        h(
+          'div',
+          { 'data-hoff-thr-actions': '' },
+          dirty
+            ? h(
+                'button',
+                {
+                  'data-hoff-btn': '',
+                  disabled: !valid || busy,
+                  onClick: () => run({ warnPercent: warnNum, hardPercent: hardNum }),
+                },
+                busy ? '保存中…' : '保存',
+              )
+            : null,
+          h(
+            'button',
+            { 'data-hoff-btn': '', disabled: busy, title: '复位为 65% / 70% 的默认线', onClick: () => run({ reset: true }) },
+            '默认',
+          ),
+          th.custom ? h('span', { 'data-hoff-badge': '' }, '单独设') : null,
+          compact
+            ? h(
+                'span',
+                {
+                  'data-hoff-meta': '',
+                  title: `DSH 自动压缩：${compact.tokens.toLocaleString()} tokens · 窗口 ${compact.window.toLocaleString()} · ${compact.basis}`,
+                },
+                `DSH 压缩线 ${compact.ratio}%`,
+              )
+            : null,
+          overCompact
+            ? h('span', { 'data-hoff-warn': '' }, `硬线 ≈ ${Math.round(hardTokens).toLocaleString()} Token，已越过压缩线，会先被整段摘要`)
+            : null,
+          msg ? h('span', { 'data-hoff-warn': '' }, msg) : null,
+        ),
+      )
+    }
+
+    function ChainsTab(props = {}) {
+      return h(ChainsBoard, {
+        sessionId: props.sessionId,
+        variant: 'tab',
+        openSession: props.openSession,
+        unarchiveSession: props.unarchiveSession,
+      })
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        const style = document.createElement('style')
+        style.setAttribute('data-plugin-css', 'dsh-torch')
+        style.textContent = CSS
+        document.head.appendChild(style)
+        if (typeof ctx.effect === 'function') ctx.effect(() => () => style.remove(), 'dsh-torch: 样式')
+
+        // 服务在点击时才取：它们可能比本插件晚激活。
+        const openSession = (id) => {
+          const ws = ctx.get?.('uiWorkspace')
+          if (!ws?.openSession) throw new Error('uiWorkspace.openSession 不可用')
+          ws.openSession(id)
+        }
+        const unarchiveSession = async (id) => {
+          const ws = ctx.get?.('uiWorkspace')
+          if (!ws?.unarchiveSession) throw new Error('uiWorkspace.unarchiveSession 不可用')
+          await ws.unarchiveSession(id)
+        }
+
+        ctx.slots.inject('conversation.composer.dock', () =>
+          ctx.slots.register({ name: 'conversation.composer.dock', id: 'handoff', order: 2 }, HandoffPercent),
+        )
+
+        ctx.slots.inject('conversation.view', () =>
+          ctx.slots.register(
+            {
+              name: 'conversation.view',
+              id: 'dsh-torch-chains',
+              order: 21,
+              label: () => '交接链',
+              inject: (sessionId) => ({ sessionId, openSession, unarchiveSession }),
+            },
+            ChainsTab,
+          ),
+        )
+
+        ctx.slots.inject('settings.section', () =>
+          ctx.slots.register(
+            { name: 'settings.section', id: 'dsh-torch', order: 43, label: '交接链路' },
+            () => h(ChainsBoard, { sessionId: '', variant: 'settings', openSession, unarchiveSession }),
+          ),
+        )
+      },
+    }
+  },
+})

@@ -1,0 +1,54 @@
+{
+  "name": "dsh-handoff-torch",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Session handoff for DeepSeek Harness: at 65% it nudges the session to wrap up, at 70% it writes the handoff document, starts the successor with the same agent preset and permission preset, hands over the last assistant output, and archives the old session. Keeps a per-chain handoff timeline so parallel chains cannot take over each other's sessions.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ztan4706/dsh-handoff-torch.git"
+  },
+  "homepage": "https://github.com/ztan4706/dsh-handoff-torch#readme",
+  "bugs": {
+    "url": "https://github.com/ztan4706/dsh-handoff-torch/issues"
+  },
+  "author": "ztan4706",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "deepseek",
+    "deepseek-harness",
+    "dsh-plugin",
+    "handoff",
+    "context"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test \"tests/*.test.mjs\" && node tests/smoke.mjs"
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.1 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    },
+    "kind": "plugin"
+  }
+}
