@@ -77,12 +77,12 @@ test('孤立会话、dryRun 没交出下一棒的都不算链', () => {
   assert.equal(built.chains.length, 0)
 })
 
-test('链上名字换过：写成 A → B', () => {
+test('链上名字换过：只显示最新一棒的名字（不写 A → B）', () => {
   const built = buildChains(
     { a: { handoff: { to: 'b', at: T(1) } }, b: {} },
     metaMap({ a: 'maint-chain', b: 'demo-chain' }),
   )
-  assert.equal(built.chains[0].name, 'maint-chain → demo-chain')
+  assert.equal(built.chains[0].name, 'demo-chain')
 })
 
 test('metaOf 抛错也不崩，退回 state 行里的标题', () => {
