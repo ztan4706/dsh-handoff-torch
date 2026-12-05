@@ -32,16 +32,17 @@ window.__ModuleLoader__.load({
     const CSS = `
       [data-hoff-page]{display:flex;flex-direction:column;gap:12px;max-width:960px;padding:2px 2px 12px}
       [data-hoff-tab]{box-sizing:border-box;height:100%;overflow:auto;padding:14px 16px 18px}
-      [data-hoff-top]{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
-      [data-hoff-h]{font-size:11px;font-weight:600;letter-spacing:.04em;
-        color:var(--dsw-alias-label-tertiary,#9aa0a6)}
-      [data-hoff-note]{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,#9aa0a6)}
+      [data-hoff-top]{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+      [data-hoff-note]{font-size:13px;line-height:19px;font-weight:700;letter-spacing:.01em;
+        color:var(--dsw-alias-label-primary,#e8eaed)}
       [data-hoff-btn]{padding:4px 9px;border-radius:7px;font:inherit;font-size:11.5px;cursor:pointer;
         border:1px solid var(--dsw-alias-bg-layer-3,rgba(255,255,255,.16));
         background:var(--dsw-alias-bg-layer-4,rgba(128,128,128,.14));color:inherit}
       [data-hoff-card]{display:flex;flex-direction:column;gap:2px;padding:10px 12px 6px;border-radius:10px;
-        background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.08))}
-      [data-hoff-card][data-current="1"]{box-shadow:inset 0 0 0 1px rgba(47,158,95,.45)}
+        background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.08));
+        box-shadow:inset 0 0 0 1px rgba(226,231,240,.10),inset 0 0 24px rgba(226,231,240,.055)}
+      [data-hoff-card][data-current="1"]{box-shadow:inset 0 0 0 1px rgba(47,158,95,.45),
+        inset 0 0 24px rgba(226,231,240,.055),inset 0 0 30px rgba(47,158,95,.10)}
       [data-hoff-list]{display:flex;flex-direction:column;gap:2px}
       [data-hoff-head]{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-bottom:2px}
       [data-hoff-head][data-clickable="1"]{cursor:pointer;user-select:none}
@@ -107,6 +108,17 @@ window.__ModuleLoader__.load({
         color:inherit;border:1px solid transparent}
       [data-hoff-num]:hover{border-color:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.14))}
       [data-hoff-num]:focus{outline:none;border-color:var(--dsw-alias-accent,rgba(88,132,255,.5))}
+      /* 收尾=橙黄，硬线=橙红：一眼分清哪个是提醒线、哪个是强制线 */
+      [data-hoff-num][data-tone="warn"]{border-color:rgba(245,166,35,.55);background:rgba(245,166,35,.12);
+        color:#ffc44d;font-weight:600}
+      [data-hoff-num][data-tone="warn"]:hover{border-color:rgba(245,166,35,.85)}
+      [data-hoff-num][data-tone="warn"]:focus{outline:none;border-color:#f5a623;
+        box-shadow:0 0 0 2px rgba(245,166,35,.22)}
+      [data-hoff-num][data-tone="hard"]{border-color:rgba(255,90,60,.55);background:rgba(255,90,60,.12);
+        color:#ff7a5c;font-weight:600}
+      [data-hoff-num][data-tone="hard"]:hover{border-color:rgba(255,90,60,.85)}
+      [data-hoff-num][data-tone="hard"]:focus{outline:none;border-color:#ff5a3c;
+        box-shadow:0 0 0 2px rgba(255,90,60,.22)}
       [data-hoff-warn]{color:#d4553f}
       [data-hoff-backdrop]{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.38);
         display:flex;align-items:center;justify-content:center;padding:24px}
@@ -303,7 +315,6 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { 'data-hoff-top': '' },
-          h('div', { 'data-hoff-h': '' }, isTab ? '交接链' : '交接链路'),
           h('div', { 'data-hoff-note': '' }, '在役在最上面；点一行打开那个会话；链名右边能写备注；每条链能单独设交接阈值。'),
           h('button', { 'data-hoff-btn': '', onClick: load }, snap.loading ? '读取中…' : '刷新'),
           h('button', { 'data-hoff-btn': '', onClick: () => setHelpOpen(true) }, '上下文阈值解释'),
@@ -529,9 +540,10 @@ window.__ModuleLoader__.load({
       const fmtTok = (pct) => (Number.isFinite(pct) ? Math.round((winTokens * pct) / 100).toLocaleString('en-US') : '-')
       const hardTokens = (winTokens * hardNum) / 100
       const overCompact = compact && hardTokens > compact.tokens
-      const pctInput = (value, setValue, min, max, title) =>
+      const pctInput = (value, setValue, min, max, title, tone) =>
         h('input', {
           'data-hoff-num': '',
+          'data-tone': tone || undefined,
           type: 'number',
           min,
           max,
@@ -552,7 +564,7 @@ window.__ModuleLoader__.load({
           'div',
           { 'data-hoff-thr-row': '' },
           h('span', { 'data-hoff-thr-label': '' }, '收尾：'),
-          pctInput(warnPct, setWarnPct, 1, 98, '收尾线：到这里模型开始判断并填写交接内容'),
+          pctInput(warnPct, setWarnPct, 1, 98, '收尾线：到这里模型开始判断并填写交接内容', 'warn'),
           h('span', {}, ` %，约 ${fmtTok(warnNum)} Token`),
           h('span', { 'data-hoff-hint': '' }, '（到这里模型开始判断并填写交接内容）'),
         ),
@@ -560,7 +572,7 @@ window.__ModuleLoader__.load({
           'div',
           { 'data-hoff-thr-row': '' },
           h('span', { 'data-hoff-thr-label': '' }, '硬线：'),
-          pctInput(hardPct, setHardPct, 2, 99, '硬线：极限阈值，插件会强制进行交接'),
+          pctInput(hardPct, setHardPct, 2, 99, '硬线：极限阈值，插件会强制进行交接', 'hard'),
           h('span', {}, ` %，约 ${fmtTok(hardNum)} Token`),
           h('span', { 'data-hoff-hint': '' }, '（极限阈值，插件会强制进行交接）'),
         ),
