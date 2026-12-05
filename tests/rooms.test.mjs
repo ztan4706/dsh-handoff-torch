@@ -1,0 +1,83 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import { normalizePath, isUnder, matchRule, bucketFor, docDirFor } from '../lib/rooms.js'
+
+test('路径归一：分隔符、尾斜杠、Windows 大小写', () => {
+  assert.equal(normalizePath('H:\\鲸屋\\X\\'), 'h:/鲸屋/x')
+  assert.equal(normalizePath('/a/b///'), '/a/b')
+  assert.equal(normalizePath(''), '')
+})
+
+test('isUnder：子路径在、同路径在、兄弟路径不在', () => {
+  assert.equal(isUnder('H:\\鲸屋\\E1021-饱鲸\\项目', 'H:/鲸屋/E1021-饱鲸'), true)
+  assert.equal(isUnder('H:/鲸屋/E1021-饱鲸', 'H:\\鲸屋\\E1021-饱鲸\\'), true)
+  assert.equal(isUnder('H:/鲸屋/E1022-Echo', 'H:/鲸屋/E1021-饱鲸'), false)
+  assert.equal(isUnder('H:/鲸屋/E1021-饱鲸X', 'H:/鲸屋/E1021-饱鲸'), false, '前缀相同但不是子目录')
+  assert.equal(isUnder('', 'H:/x'), false)
+})
+
+test('房间归属：屋里的会话吃房主四件套', () => {
+  const b = bucketFor('H:\\鲸屋\\E1021-饱鲸\\项目\\x', {
+    roomRoot: 'H:\\鲸屋\\E1021-饱鲸',
+    handoffDir: 'H:/鲸屋/E1021-饱鲸/交接/自动',
+    readHint: '读 BOOT.md',
+    registryPath: '项目/归档.md',
+    handoffHint: 'python 交接.py',
+  })
+  assert.equal(b.scope, 'owner')
+  assert.equal(b.handoffDir, 'H:/鲸屋/E1021-饱鲸/交接/自动')
+  assert.equal(b.readHint, '读 BOOT.md')
+  assert.equal(b.registryPath, '项目/归档.md')
+})
+
+test('房间归属：屋外会话走路人方案——四件套全清、文档落它自己的 .dsh/handoff', () => {
+  const b = bucketFor('E:\\DSH local workstation', {
+    roomRoot: 'H:\\鲸屋\\E1021-饱鲸',
+    handoffDir: 'H:/鲸屋/E1021-饱鲸/交接/自动',
+    readHint: '读 BOOT.md',
+    registryPath: '项目/归档.md',
+    handoffHint: 'python 交接.py',
+  })
+  assert.equal(b.scope, 'stranger')
+  assert.equal(b.handoffDir, '')
+  assert.equal(b.readHint, '')
+  assert.equal(b.registryPath, '')
+  assert.equal(b.handoffHint, '')
+  assert.equal(docDirFor(b), 'E:/DSH local workstation/.dsh/handoff')
+})
+
+test('没配 roomRoot：行为跟老版本一致（谁都吃全局）', () => {
+  const b = bucketFor('E:\\anywhere', { handoffDir: 'H:/x', readHint: 'r' })
+  assert.equal(b.scope, 'owner')
+  assert.equal(b.handoffDir, 'H:/x')
+})
+
+test('workspaceRules：最长前缀优先，缺的字段回落到默认', () => {
+  const cfg = {
+    roomRoot: 'H:/鲸屋/E1021-饱鲸',
+    handoffDir: 'H:/default/handoff',
+    readHint: '默认提示',
+    workspaceRules: [
+      { match: 'E:/DSH local workstation', readHint: '管家的提示' },
+      { match: 'E:/DSH local workstation/room2', handoffDir: 'E:/r2/handoff', readHint: '二号房间' },
+      { match: 'F:/other', handoffDir: 'F:/other/handoff' },
+    ],
+  }
+  const a = bucketFor('E:/DSH local workstation/project', cfg)
+  assert.equal(a.scope, 'owner')
+  assert.equal(a.readHint, '管家的提示')
+  assert.equal(a.handoffDir, 'H:/default/handoff', '规则没写就回落默认')
+
+  const b = bucketFor('E:/DSH local workstation/room2/sub', cfg)
+  assert.equal(b.handoffDir, 'E:/r2/handoff', '更长的 match 赢')
+  assert.equal(b.readHint, '二号房间')
+
+  const c = bucketFor('E:/DSH local workstation/room3', cfg)
+  assert.equal(c.readHint, '管家的提示', 'room2 不该盖住更短的规则')
+})
+
+test('matchRule 对空规则表、坏规则都稳', () => {
+  assert.equal(matchRule('H:/x', null), null)
+  assert.equal(matchRule('H:/x', [{}, { match: '' }]), null)
+})

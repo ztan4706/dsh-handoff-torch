@@ -1,5 +1,25 @@
 # 变更日志
 
+## 1.1.0 — 2026-12-05
+
+**交接按房间分桶、按实时值取预设、起棒前先查撞棒。** 起因是管家工作区的一份 issue：
+一条 `E:\` 的会话被 torch 拉进了房主的交接体系（文档写进房主目录、prompt 塞了房主的启动协议、
+预设还被带成了旧值）。
+
+- **房间归属**：新配置 `roomRoot` / `workspaceRules`。只有住在 `roomRoot` 里的会话才吃
+  `handoffDir` / `readHint` / `registryPath` / `handoffHint`；屋外会话走「路人方案」——
+  文档落 `<cwd>/.dsh/handoff/`，三件套清空，prompt 里明说「没有房主协议」。
+  文档与事件都标出「协议来源：房主 / 路人」以及本会话的 `cwd`。
+  不配 `roomRoot` 的老安装行为不变。
+- **预设取实时值**：`header.agentPreset` 是**建会话那一刻**的值，用户在 GUI 里换模式只写
+  `agent-preset/selected` 事件与 projcache，header 不跟着改。`presetOf()` 改成
+  **projcache → header → composed**；文档里三个来源并列，起棒后回读新会话预设（`preset-check` 事件 +
+  文档「起棒核对」一节），不一致就如实标出来（只记不自动改，避免打断接班第一轮）。
+- **撞棒闸**：新增 `manualHandoffDirs`。会话里出现往手工交接目录写的工具调用（默认 15 分钟窗口）时，
+  `handoff_now` 拒绝并要求 `force: true`；硬线自动交接把「撞棒提示」写进文档。
+  `handoff_status` 多一个 `collisions` 视图。
+- 交接文档「下一棒第一件事」改成用**这个房间**的 `readHint`（原来只写进 prompt，文档里一直是占位）。
+
 ## 1.0.2 — 2026-12-05
 
 **链路面板的视觉分层：一眼分清收尾线、硬线和「哪条是我这条链」。**

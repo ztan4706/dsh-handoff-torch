@@ -23,6 +23,7 @@ import {
 } from './lib/decide.js'
 import { inspectExistingTool } from './lib/tool-gate.js'
 import { buildChains, positionInChain, relinkHandoff } from './lib/chains.js'
+import { bucketFor, docDirFor } from './lib/rooms.js'
 
 // 状态栏那个「handoff xx%」：把一个投影（wire.view）送到浏览器，客户端直接读，不自己折事件。
 // 口径：只认 provider 在 assistant/message 里报的 usage.inputTokens（= 上一次请求的 prompt 大小），
@@ -169,6 +170,15 @@ export function apply(ctx, config = {}) {
     settleMs: Number(config.settleMs) >= 0 ? Number(config.settleMs) : 1500,
     // 答应当这一轮结束后归档，但这轮迟迟不结束（崩了 / 卡住）时的兜底期限。
     pendingTtlMs: Number(config.pendingTtlMs) > 0 ? Number(config.pendingTtlMs) : 10 * 60 * 1000,
+    // 房间归属（1.1.0）：房主协议只对住在这间屋子里的会话生效。
+    // 别的房间的会话走「路人方案」——文档落它自己的 .dsh/handoff，不带房主的 readHint / 登记表。
+    roomRoot: String(config.roomRoot || '').trim(),
+    // 更细的多房间覆盖：{ match, handoffDir?, readHint?, registryPath?, handoffHint? }，最长前缀优先。
+    workspaceRules: Array.isArray(config.workspaceRules) ? config.workspaceRules : [],
+    // 撞棒闸（1.1.0）：手工交接目录（相对 roomRoot 或绝对路径）。模型刚往这些目录写过东西，
+    // 就说明这台机器上已经有人在做交接了——`handoff_now` 要 `force: true` 才肯再来一棒。
+    manualHandoffDirs: Array.isArray(config.manualHandoffDirs) ? config.manualHandoffDirs : [],
+    collisionWindowMinutes: Number(config.collisionWindowMinutes) > 0 ? Number(config.collisionWindowMinutes) : 15,
   }
 
   const log = (...a) => {
@@ -522,6 +532,57 @@ export function apply(ctx, config = {}) {
     return best
   }
 
+  // ---------------------------------------------------------------- 撞棒闸（1.1.0）
+  // 2026-12-05 真事：源会话先按手工流程写了人版交接单（还打算让房东手开一个新会话），
+  // 同一分钟又看到 torch 的提醒去调了 `handoff_now` —— 同一会话两套交接同时跑。
+  // torch 看不见「人的意图」，但看得见**它自己刚往哪个目录写过东西**：
+  // 会话里出现往 `manualHandoffDirs` 写的工具调用，就把这个会话标记成「可能已在人工交接」。
+  const manualWrites = new Map()
+
+  function manualDirsNow() {
+    const roots = []
+    for (const raw of cfg.manualHandoffDirs) {
+      const s = String(raw || '').trim()
+      if (!s) continue
+      const isAbs = /^[a-zA-Z]:[\\/]/.test(s) || /^\//.test(s)
+      roots.push(isAbs ? s : cfg.roomRoot ? path.join(cfg.roomRoot, s) : s)
+    }
+    return roots
+  }
+
+  /** tool 参数是 JSON 字符串（反斜杠被转义），平掉再比路径。 */
+  function flattenArgs(args) {
+    return String(args || '')
+      .replace(/\\\\/g, '\\')
+      .replace(/\\/g, '/')
+      .toLowerCase()
+  }
+
+  ctx.on('session/event', (session, event) => {
+    try {
+      if (!event || event.type !== 'tool/call') return
+      const name = String(event.data?.name || '')
+      if (!['write', 'edit', 'apply_patch', 'bash', 'pwsh'].includes(name)) return
+      const flat = flattenArgs(event.data?.arguments)
+      if (!flat) return
+      const hit = manualDirsNow().find((dir) => {
+        const norm = String(dir).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+        return norm && flat.includes(norm)
+      })
+      if (!hit) return
+      manualWrites.set(String(session?.id || ''), { at: Date.now(), dir: hit, tool: name })
+    } catch {
+      /* 记不上就算了，别让闸门把交接拖死 */
+    }
+  })
+
+  function collisionOf(sessionId) {
+    const rec = manualWrites.get(String(sessionId || ''))
+    if (!rec) return null
+    if (Date.now() - rec.at > cfg.collisionWindowMinutes * 60_000) return null
+    return rec
+  }
+
   // 每个会话的备注。文件不在就当空；解析失败也当空，别把面板带崩。
   let notesCache = null
   function readNotes() {
@@ -668,18 +729,33 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function presetOf(agent) {
+  /**
+   * 预设的三个来源。1.1.0 起**实时值（projcache）优先**：
+   * `header.agentPreset` 是建会话那一刻的值，用户后来在 GUI 里换模式只写
+   * `agent-preset/selected` 事件与 projcache，header 不会跟着改——
+   * 2026-12-05 管家那条 issue 就是被这个旧值带成「创造模式」的。
+   */
+  function presetSourcesOf(agent) {
+    const out = { header: '', projcache: '', composed: '' }
     try {
       const s = agent?.session
-      const live = String(s?.header?.agentPreset || '').trim()
-      if (live) return live
-      const fromFile = String(projRows(String(s?.id || ''))?.agentPreset?.val || '').trim()
-      if (fromFile) return fromFile
-      // 最后才退回组合预设（它老给 standard，不能再放在前面）
-      return String(presets()?.composedPreset?.(agent?.ctx) || '').trim()
+      out.header = String(s?.header?.agentPreset || '').trim()
+      out.projcache = String(projRows(String(s?.id || ''))?.agentPreset?.val || '').trim()
     } catch {
-      return ''
+      /* 读不到就当空 */
     }
+    try {
+      // 最后才退回组合预设：它老给 standard，不能放前面。
+      out.composed = String(presets()?.composedPreset?.(agent?.ctx) || '').trim()
+    } catch {
+      /* 服务不在就当空 */
+    }
+    return out
+  }
+
+  function presetOf(agent) {
+    const s = presetSourcesOf(agent)
+    return s.projcache || s.header || s.composed || ''
   }
 
   function permissionOf(agent) {
@@ -713,6 +789,24 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /** 这个会话住哪间屋、该用哪套交接配置（1.1.0 房间分桶）。 */
+  function roomOf(agent) {
+    try {
+      return bucketFor(cwdOf(agent), cfg)
+    } catch {
+      return bucketFor('', cfg)
+    }
+  }
+
+  /** 回读某个会话现在的预设：header 与 projcache 各一份（起棒核对用）。 */
+  function readPresetOfSession(sessionId) {
+    const id = String(sessionId || '')
+    return {
+      header: String(agents()?.get?.(id)?.session?.header?.agentPreset || '').trim(),
+      projcache: String(projRows(id)?.agentPreset?.val || '').trim(),
+    }
+  }
+
   async function deliver(text, sessionId) {
     const task = await ctx.schedule.create({
       title: 'dsh-torch 投递',
@@ -738,13 +832,14 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function nudgeText(level, pct, th = {}, windowTokens = 0) {
+  function nudgeText(level, pct, th = {}, windowTokens = 0, hintText = cfg.handoffHint) {
     const warnPercent = Number.isFinite(Number(th.warnPercent)) ? Number(th.warnPercent) : cfg.warnPercent
     const hardPercent = Number.isFinite(Number(th.hardPercent)) ? Number(th.hardPercent) : cfg.hardPercent
     const compact = compactLineFor(windowTokens)
     const compactNote = compact && compact.ratio ? `DSH 自己那条压缩线在 ${compact.ratio}%，撞上会整段摘要、不可逆。` : ''
     if (level === 'warn') {
-      const hint = String(cfg.handoffHint || '').trim()
+      // 1.1.0：怎么写交接由「这个会话所属房间」决定；路人方案给空，不把房主的流程塞给别人。
+      const hint = String(hintText || '').trim()
       return (
         `（dsh-torch：这个会话已到 **${pct}%**，动笔线 ${warnPercent}%，硬线 ${hardPercent}%。）\n\n` +
         '现在收尾：**完成手上这一轮**' + (hint ? ` → ${hint}` : '') + ' → **调 `handoff_now`**。\n' +
@@ -796,10 +891,14 @@ export function apply(ctx, config = {}) {
     const sessionId = String(agent?.session?.id || '')
     const title = titleOf(agent)
     const preset = presetOf(agent)
+    const presetSources = presetSourcesOf(agent)
     const permission = permissionOf(agent)
     const cwd = cwdOf(agent)
+    const room = roomOf(agent)
     const at = iso()
-    const dir = cfg.handoffDir || path.join(STORE_DIR, 'handoffs')
+    // 1.1.0：文档落到这个会话自己那间屋——配了 handoffDir 且它属于本房间才用，
+    // 别的房间的会话落 `<cwd>/.dsh/handoff`，绝不往房主目录里写。
+    const dir = docDirFor(room) || path.join(STORE_DIR, 'handoffs')
     const docPath = path.join(dir, `交接-${sessionId.slice(0, 12)}-${at.replace(/[:.]/g, '-')}.md`)
     // 交接前先看清自己在哪条链：这时旧会话的边还没写进 state，它在链尾，位置算得出来。
     const pos = chainsNow(sessionId).current
@@ -816,11 +915,15 @@ export function apply(ctx, config = {}) {
       tokens: Number(pressure?.pressureTokens || 0),
       budget: windowNow(pressure),
       preset,
+      presetSources,
       permission,
       lastOutput: lastOutputOf(agent),
+      readHint: room.readHint,
       chainName,
       chainIndex,
       chainTotal,
+      scope: room.scope,
+      cwd,
     })
 
     try {
@@ -828,6 +931,28 @@ export function apply(ctx, config = {}) {
       fs.writeFileSync(docPath, doc, 'utf8')
     } catch (err) {
       warn('交接文档写不出来：' + err.message)
+    }
+
+    // 撞棒提示写进同一份文档：手动触发可能被 force 越过，硬线自动交接则一定会走到这里。
+    const clash = collisionOf(sessionId)
+    if (clash) {
+      try {
+        fs.appendFileSync(
+          docPath,
+          [
+            '',
+            '## 撞棒提示',
+            '',
+            `这个会话在 ${new Date(clash.at).toISOString()} 往手工交接目录写过东西（${clash.tool}）：\`${clash.dir}\`。`,
+            '可能已经有人在做交接——接手后先确认那一棒，别两边都当真。',
+            '',
+          ].join('\n'),
+          'utf8',
+        )
+      } catch {
+        /* 追加不上不影响交接本体 */
+      }
+      event({ kind: 'collision-note', sessionId, tool: clash.tool, dir: clash.dir })
     }
 
     event({
@@ -840,6 +965,8 @@ export function apply(ctx, config = {}) {
       preset,
       permission,
       docPath,
+      cwd,
+      scope: room.scope,
       steps: planSteps('hard', { autoStart: cfg.autoStart, dryRun }),
       dryRun,
     })
@@ -850,7 +977,7 @@ export function apply(ctx, config = {}) {
     }
     if (!cfg.autoStart) {
       const th = opts.thresholds || { warnPercent: cfg.warnPercent, hardPercent: cfg.hardPercent }
-      await deliver(nudgeText('hard', pct, th, Number(pressure?.contextWindow || 0)), sessionId)
+      await deliver(nudgeText('hard', pct, th, Number(pressure?.contextWindow || 0), room.handoffHint), sessionId)
       return { ok: true, autoStart: false, docPath }
     }
 
@@ -860,12 +987,13 @@ export function apply(ctx, config = {}) {
       title,
       pct,
       hardPercent: Number(opts.thresholds?.hardPercent) || cfg.hardPercent,
-      readHint: cfg.readHint,
+      readHint: room.readHint,
       archiveOld: config.archiveOld !== false,
-      registryPath: cfg.registryPath,
+      registryPath: room.registryPath,
       chainName,
       chainIndex,
       chainTotal,
+      scope: room.scope,
     })
 
     let newId = null
@@ -917,6 +1045,42 @@ export function apply(ctx, config = {}) {
       }
     }
 
+    // 1.1.0：起棒核对——回读新会话的预设，不一致就记一笔并写进同一份文档。
+    // 只记不自动改：`agentPresets.select` 会重组合预设，那样会把接班的第一轮打断。
+    let presetCheck = null
+    if (newId) {
+      try {
+        const got = readPresetOfSession(newId)
+        const observed = got.projcache || got.header
+        presetCheck = { want: preset, header: got.header, projcache: got.projcache, ok: !preset || observed === preset }
+        event({ kind: 'preset-check', sessionId: newId, ...presetCheck })
+        if (!presetCheck.ok) {
+          warn(
+            `起棒核对：想要预设 ${preset || '?'}，新会话实际 ${observed || '?'}` +
+              `（header ${got.header || '?'} / projcache ${got.projcache || '?'}）`,
+          )
+        }
+        fs.appendFileSync(
+          docPath,
+          [
+            '',
+            '## 三、起棒核对',
+            '',
+            '| 项 | 值 |',
+            '| --- | --- |',
+            `| 想要预设 | \`${preset || '?'}\` |`,
+            `| 新会话 header | \`${got.header || '?'}\` |`,
+            `| 新会话 projcache | \`${got.projcache || '（还没写过；第一轮收尾后才有）'}\` |`,
+            `| 核验 | ${presetCheck.ok ? '一致' : '**不一致——接班先按实际值判断自己的身份**'} |`,
+            '',
+          ].join('\n'),
+          'utf8',
+        )
+      } catch (err) {
+        warn('起棒核对失败：' + err.message)
+      }
+    }
+
     if (newId) {
       // 先搬任务、再归档：反过来会让任务短暂指向一个已归档的会话
       await retargetSchedules(sessionId, newId)
@@ -937,7 +1101,7 @@ export function apply(ctx, config = {}) {
       schedulePendingArchive(sessionId)
     }
 
-    return { ok: Boolean(newId), docPath, to: newId }
+    return { ok: Boolean(newId), docPath, to: newId, presetCheck }
   }
 
   async function onTurnStopping(payload) {
@@ -988,7 +1152,10 @@ export function apply(ctx, config = {}) {
         persist()
         event({ kind: 'nudge', level: 'warn', sessionId, pct })
         try {
-          await deliver(nudgeText('warn', pct, thresholds, Number(pressure?.contextWindow || 0)), sessionId)
+          await deliver(
+            nudgeText('warn', pct, thresholds, Number(pressure?.contextWindow || 0), roomOf(agent).handoffHint),
+            sessionId,
+          )
         } catch (err) {
           warn('提醒投不进去：' + err.message)
         }
@@ -1106,6 +1273,7 @@ export function apply(ctx, config = {}) {
         recent: recent.slice(-limit),
         sessions: state.sessions,
         pendingArchives: state.pendingArchives,
+        collisions: [...manualWrites.entries()].map(([sessionId, rec]) => ({ sessionId, ...rec })),
         externalTools,
         coupling,
         panel,
@@ -1289,6 +1457,16 @@ export function apply(ctx, config = {}) {
       if (pct != null && pct < th.warnPercent && !args.force) {
         throw new Error(
           `handoff_now: 现在 ${pct}%，还没到这条链的 ${th.warnPercent}% 提醒线；确实要现在交就传 force: true`,
+        )
+      }
+      // 1.1.0 撞棒闸：这个会话刚往手工交接目录写过东西 → 可能已经有人在交接，别再起一棒。
+      const clash = collisionOf(sessionId)
+      if (clash && args.force !== true) {
+        const minutesAgo = Math.max(1, Math.round((Date.now() - clash.at) / 60_000))
+        event({ kind: 'collision-manual', sessionId, tool: clash.tool, dir: clash.dir, minutesAgo })
+        throw new Error(
+          `handoff_now: 这个会话 ${minutesAgo} 分钟前刚往手工交接目录写过东西（${clash.tool}）——` +
+            '可能已经在走人工交接，torch 不该再起一棒。确认要再来一棒就传 force: true。',
         )
       }
       const reason = String(args.reason || '').trim() || `模型主动交接（${pct == null ? '?' : pct + '%'}）`

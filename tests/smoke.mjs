@@ -84,13 +84,13 @@ function fakeContext({ pressure, permission = 'danger-full-access', noController
   return { ctx, handlers, calls, cleanups }
 }
 
-function fakeAgent(id = 'session-old') {
+function fakeAgent(id = 'session-old', cwd = '/workspace/demo') {
   return {
     ctx: {},
     session: {
       id,
       title: 'demo-chain',
-      header: { cwd: '/workspace/demo', agentPreset: 'cordis' },
+      header: { cwd, agentPreset: 'cordis' },
       deriveMessages: () => [
         { role: 'user', content: '干这个' },
         { role: 'assistant', content: [{ type: 'text', text: '这一段是上一轮最后说的话。' }] },
@@ -754,4 +754,84 @@ test('第三方默认：没配 readHint / registryPath 也能起下一棒，prom
   assert.ok(birth2)
   assert.match(birth2.req.prompt, /读 docs\/START\.md/)
   assert.match(birth2.req.prompt, /docs\/sessions\.md/)
+})
+
+// ---------------------------------------------------------------- 1.1.0 房间分桶
+test('屋外会话：文档落自己的 .dsh/handoff，prompt 不带房主协议', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stranger-room-'))
+  const houseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'house-docs-'))
+  const { calls } = await load(
+    {
+      dryRun: false,
+      handoffDir: houseDir,
+      roomRoot: '/nonexistent-house',
+      readHint: '读 BOOT.md 的冷醒三样',
+      registryPath: '项目/归档.md',
+      handoffHint: 'python 交接.py',
+      settleMs: 5,
+    },
+    { pressure: 650_000 },
+  )
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  const out = await def.execute({ force: true }, { agent: fakeAgent('session-stranger', cwd) })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  assert.equal(docs(houseDir).length, 0, '不许往房主目录写')
+  const own = path.join(cwd, '.dsh', 'handoff')
+  assert.equal(docs(own).length, 1, '文档要落在会话自己的工作区里')
+  const doc = fs.readFileSync(path.join(own, docs(own)[0]), 'utf8')
+  assert.match(doc, /路人/)
+  assert.match(doc, /没有房主协议|未套用房主协议/)
+
+  const birth = calls.schedule.find((c) => c.op === 'create' && c.req.target.kind === 'new_once')
+  assert.doesNotMatch(birth.req.prompt, /BOOT\.md/, '屋里那套冷醒三样不该塞给别人')
+  assert.doesNotMatch(birth.req.prompt, /归档\.md/, '不碰房主的登记表')
+  assert.match(birth.req.prompt, /没有房主协议/)
+})
+
+test('预设：projcache（实时）优先于 header（建会话时的旧值）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'preset-docs-'))
+  const { calls, home } = await load({ dryRun: false, handoffDir: dir, settleMs: 5 }, { pressure: 600_000 })
+  const pc = path.join(home, 'storages', 'session_projcache', 'sessions')
+  fs.mkdirSync(pc, { recursive: true })
+  fs.writeFileSync(
+    path.join(pc, 'session-old.json'),
+    JSON.stringify({ record: { rows: { agentPreset: { val: 'standard' } } } }),
+  )
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  // fakeAgent 的 header 说 cordis，projcache 说 standard：要以实时的 standard 为准
+  const out = await def.execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  const birth = calls.schedule.find((c) => c.op === 'create' && c.req.target.kind === 'new_once')
+  assert.equal(birth.req.target.create.agentPreset, 'standard')
+
+  const doc = fs.readFileSync(out.docPath, 'utf8')
+  assert.match(doc, /预设：standard/)
+  assert.match(doc, /projcache=`standard`/)
+  assert.match(doc, /header=`cordis`/)
+  assert.match(doc, /## 三、起棒核对/)
+  assert.match(doc, /不一致/, '假会话的 header 还是 cordis，要如实标出来')
+
+  const ev = fs.readFileSync(path.join(home, 'storages', 'dsh-torch', 'events.jsonl'), 'utf8')
+  assert.match(ev, /"kind":"preset-check"/)
+})
+
+test('撞棒闸：刚往手工交接目录写过东西的会话，handoff_now 要 force 才肯再起一棒', async () => {
+  const manualDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manual-handoff-'))
+  const docDir = fs.mkdtempSync(path.join(os.tmpdir(), 'collision-docs-'))
+  const { calls, handlers } = await load(
+    { dryRun: false, handoffDir: docDir, manualHandoffDirs: [manualDir], settleMs: 5 },
+    { pressure: 600_000 },
+  )
+  handlers['session/event']({ id: 'session-old' }, {
+    type: 'tool/call',
+    data: { name: 'write', arguments: JSON.stringify({ file_path: path.join(manualDir, '2026-12-05.md') }) },
+  })
+
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  await assert.rejects(() => def.execute({}, { agent: fakeAgent('session-old') }), /人工交接/)
+
+  const forced = await def.execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(forced.ok, true, JSON.stringify(forced))
+  const doc = fs.readFileSync(forced.docPath, 'utf8')
+  assert.match(doc, /## 撞棒提示/)
 })

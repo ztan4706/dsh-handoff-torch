@@ -108,3 +108,31 @@ test('默认值与文档一致：分母窗口（预算只兜底）/ 50 / 55', ()
   assert.equal(DEFAULTS.warnPercent, 50)
   assert.equal(DEFAULTS.hardPercent, 55)
 })
+
+test('交接文档写清房间归属与预设的三个来源', () => {
+  const doc = buildHandoffDoc({
+    sessionId: 'session-ee0d',
+    cwd: 'E:\\DSH local workstation',
+    scope: 'stranger',
+    preset: 'standard',
+    presetSources: { header: 'cordis', projcache: 'standard', composed: 'cordis' },
+    pct: 56.4,
+    tokens: 591_243,
+    budget: 1_048_576,
+  })
+  assert.match(doc, /路人/)
+  assert.match(doc, /预设：standard（实时值；header 里是建会话时的 cordis）/)
+  assert.match(doc, /header=`cordis` \/ projcache=`standard`/)
+})
+
+test('接班 prompt：屋外会话不带房主协议，回落到通用接手', () => {
+  const p = buildSuccessorPrompt({
+    docPath: 'x/交接.md',
+    sessionId: 'session-ee0d',
+    title: '自我介绍',
+    pct: 56.4,
+    scope: 'stranger',
+  })
+  assert.match(p, /没有房主协议/)
+  assert.match(p, /上一轮最后一段输出/)
+})

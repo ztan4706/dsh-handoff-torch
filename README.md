@@ -70,9 +70,18 @@
     forcePermission: '' # 空 = 跟旧会话走
     readHint: ''        # 可选：接班时先读什么（项目自己的启动约定）
     handoffHint: ''     # 可选：提醒线里“怎么写交接”的那一句
+    roomRoot: ''        # 房主协议适用范围；空 = 不校验（老行为）
+    workspaceRules: []  # 多房间覆盖：- match: 'E:\\room'，可带 handoffDir / readHint / registryPath / handoffHint
+    manualHandoffDirs: []        # 手工交接目录；刚往这里写过东西的会话，handoff_now 要 force: true
+    collisionWindowMinutes: 15   # 撞棒判定窗口
 ```
 
 `readHint` / `registryPath` / `handoffHint` 是给不同工作区留的钩子：插件本身不假设你有固定的启动文件、状态文件或某一份登记表，这些由配置说。
+
+**房间归属（1.1.0）**：配了 `roomRoot` 之后，只有住在这间屋里的会话才吃上面那套房主协议。
+别的房间的会话走「路人方案」——交接文档落在它自己的 `<cwd>/.dsh/handoff/`，
+`readHint` / `registryPath` / `handoffHint` 一律清空，prompt 里也不会出现房主的启动文件与登记表。
+多房间共用一台机器时用 `workspaceRules` 逐屋给配置（最长 `match` 优先）。
 
 ## 装
 
@@ -110,6 +119,10 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
   所以先记一笔待归档，等 `agent/status` 转 `idle`（或下一次 `turn-stopping`）再归档；`pendingArchives` 在 `handoff_status` 里能看到。
 - 旧会话如果在 `pendingTtlMs` 内一直不结束（崩溃/挂起），兜底会带 `stopActivity` 强收，事件里标 `why: deadline`。
 - 新会话应先调 `handoff_wait`：它只看「这一轮结束没有」，不看「文档写好了没有」——文档在起下一棒之前就写好了。
+- **交接配置按房间分桶**：没配 `roomRoot` 的安装保持老行为（一份配置对所有工作区生效）；
+  配了之后，屋外会话不再写房主目录、也不套用房主的 `readHint`。交接文档「附」表里标着「协议来源：房主 / 路人」。
+- **撞棒闸**：会话里出现往 `manualHandoffDirs` 写的工具调用（15 分钟窗口内），`handoff_now` 会拒绝并要求 `force: true`，
+  硬线自动交接则把「撞棒提示」写进文档；那种情况下先确认手工那一棒，别两边都当真。
 - DSH 压缩线是按 `dsh-compaction-basic` 的默认参数算的展示值；profile 真改过压缩参数时以 DSH 为准。
 - 链路图不另存真相：`state.json` 里的交接边就是唯一来源，删了它历史就没了。
 
