@@ -894,3 +894,19 @@ test('接班预设：配置里钉了就用它，不钉就沿用源会话', async
   const createB = inherited.calls.schedule.find((c) => c.op === 'create' && c.req?.target?.kind === 'new_once')
   assert.equal(createB.req.target.create.agentPreset, 'cordis', '不钉就沿用源会话的预设')
 })
+
+test('接班预设：本次调用的 preset 只影响这一棒', async () => {
+  // 插件配置留空（全机器默认），这一棒显式指定 code —— 别的链不该被牵连。
+  const { calls } = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  await def.execute({ force: true, preset: 'code' }, { agent: fakeAgent('session-old') })
+  const create = calls.schedule.find((c) => c.op === 'create' && c.req?.target?.kind === 'new_once')
+  assert.equal(create.req.target.create.agentPreset, 'code', '这一棒用调用方给的预设')
+
+  // 不带 preset 的下一棒：回到源会话
+  const second = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const def2 = second.calls.defs.find((d) => d.name === 'handoff_now')
+  await def2.execute({ force: true }, { agent: fakeAgent('session-old') })
+  const create2 = second.calls.schedule.find((c) => c.op === 'create' && c.req?.target?.kind === 'new_once')
+  assert.equal(create2.req.target.create.agentPreset, 'cordis')
+})

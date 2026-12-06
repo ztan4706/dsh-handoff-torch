@@ -908,8 +908,9 @@ export function apply(ctx, config = {}) {
     const modelWant = cfg.model
       ? `${cfg.modelProvider ? cfg.modelProvider + '/' : ''}${cfg.model}${cfg.reasoningEffort ? ' · ' + cfg.reasoningEffort : ''}`
       : ''
-    // 接班棒要的预设：配置钉了就用配置，否则沿用源会话。
-    const presetForChild = cfg.preset || preset
+    // 接班棒要的预设：本次调用的 preset 优先（只影响这一棒），其次配置里的默认，最后沿用源会话。
+    // 为什么要有「本次」这一档：插件配置是**全机器**的，钉成 code 会把「DSH 维护」那条链也一起钉错。
+    const presetForChild = String(opts.preset || '').trim() || cfg.preset || preset
     const cwd = cwdOf(agent)
     const room = roomOf(agent)
     const at = iso()
@@ -1509,6 +1510,11 @@ export function apply(ctx, config = {}) {
           type: 'boolean',
           description: 'Write the doc and report where it went, but do not start a successor or archive this session.',
         },
+        preset: {
+          type: 'string',
+          description:
+            'Agent preset for THIS successor only (e.g. code). Omit to fall back to the plugin default, then to the source session preset.',
+        },
       },
       additionalProperties: false,
     },
@@ -1554,6 +1560,7 @@ export function apply(ctx, config = {}) {
         (await runHandoff(agent, pressure, pct, reason, String(args.summary || ''), {
           dryRun: args.dryRun === true,
           thresholds: th,
+          preset: String(args.preset || '').trim(),
         })) ||
         {}
       if (out.dryRun) {
