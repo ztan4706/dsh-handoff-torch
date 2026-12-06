@@ -30,7 +30,13 @@ function fakeContext({ pressure, permission = 'danger-full-access', noController
           current: () => permission,
           set: (session, preset) => calls.permissions.push([session?.id, preset]),
         },
-        agentPresets: { composedPreset: () => 'cordis' },
+        agentPresets: {
+          composedPreset: () => 'cordis',
+          list: async () => [
+            { id: 'standard', name: 'standard', order: 1 },
+            { id: 'code', name: '代码与插件', order: 7 },
+          ],
+        },
         agentDefaultModel: {
           currentSelection: () => ({ ...modelState.current }),
           saveSelection: async (next) => {
@@ -473,6 +479,13 @@ test('每条链的接班预设：单独存、单独清，不碰阈值', async ()
 
   // 另一条链不受影响
   assert.equal((await getChain('c')).preset, '', '别的链不该被牵连')
+
+  // 下拉的候选名单：必须有内容（1.3.0 的 bug 就是这里被同名变量遮住、永远是空的）
+  const listing = mkRes()
+  await route.handler(fakeReq('GET', '/api/dsh-torch/chains'), listing)
+  const payload = JSON.parse(listing.body)
+  assert.ok(Array.isArray(payload.presets) && payload.presets.length >= 2, '要列出可选的预设')
+  assert.ok(payload.presets.some((p) => p.id === 'code'), '名单里要有 code')
 
   const clear = mkRes()
   await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', preset: '' }), clear)

@@ -1676,18 +1676,37 @@ export function apply(ctx, config = {}) {
       const method = String(req.method || 'GET').toUpperCase()
       if (method === 'GET' && (p === '/' || p === '/chains')) {
         // 顺带把「可选的预设」列出来：面板上那个下拉要用，别让客户端自己去猜有哪些。
-        let presets = []
+        // ⚠️ 变量名别叫 `presets`——那会遮住上面那个 `presets()` 服务访问器，
+        // 调用当场抛错（1.3.0 就是这样让下拉只剩「继承源会话」的）。
+        let presetList = []
+        let presetError = ''
         try {
           const roster = (await presets()?.list?.()) || []
-          presets = roster
+          presetList = roster
             .map((x) => ({ id: String(x?.id || ''), name: String(x?.name || x?.id || '') }))
             .filter((x) => x.id !== '')
-        } catch {
-          /* 列不出来就不列：面板会退化成「只显示继承」 */
+        } catch (err) {
+          presetError = String(err?.message ?? err)
+          // 退路：直接问 loader 有哪些 `@deepseek-ai/dsh-agent-preset` 行。
+          try {
+            const rows = ctx.get?.('configEditor')?.configuration?.() || []
+            const seen = new Set()
+            for (const row of rows) {
+              const conf = row?.override ?? row?.entry?.config ?? row?.config ?? {}
+              const id = String(conf?.id || '').trim()
+              if (id === '' || seen.has(id)) continue
+              seen.add(id)
+              presetList.push({ id, name: String(conf?.name || id), order: Number(conf?.order) || 0 })
+            }
+            presetList.sort((a, b) => (a.order || 0) - (b.order || 0))
+          } catch {
+            /* 两条路都不行就只显示「继承」 */
+          }
         }
         return sendJson(res, 200, {
           ok: true,
-          presets,
+          presets: presetList,
+          ...(presetError ? { presetsError: presetError } : {}),
           ...chainsNow(url.searchParams.get('sessionId') || ''),
         })
       }

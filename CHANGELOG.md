@@ -1,5 +1,15 @@
 # 变更日志
 
+## 1.3.1 — 2026-12-06
+
+**修 1.3.0 的下拉只有「继承源会话」。** `GET /chains` 里那个分支写成了
+`let presets = []`，把外层的 `presets()` 服务访问器**遮住**了——`presets()?.list?.()` 当场抛
+「presets is not a function」，又被 catch 吞掉，于是名单永远是空数组。
+
+- 改名 `presetList`；catch 里加退路：问 loader 有哪些 `@deepseek-ai/dsh-agent-preset` 行。
+- 失败时回包里带 `presetsError`，下次不用猜。
+- 冒烟里补一条断言：`/chains` 必须列出可选预设（且含 `code`）。
+
 ## 1.3.0 — 2026-12-06
 
 **每条链可以在面板里选「接班预设」了。** 1.2.x 只能全局钉（配置）或者交接时口头指定（参数），
