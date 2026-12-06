@@ -440,6 +440,45 @@ const CHAIN_SESSIONS = {
   d: { title: 'maint-chain', lastPct: 40.9 },
 }
 
+test('每条链的接班预设：单独存、单独清，不碰阈值', async () => {
+  const home = seededHome(CHAIN_SESSIONS)
+  process.env.DSH_HOME = home
+  const ws = fakeWebServer()
+  seq += 1
+  const mod = await import('../index.js?smoke=' + seq)
+  mod.apply(fakeContext({ pressure: 1000, webServer: ws }).ctx, { dryRun: true })
+  const route = ws.routes[0]
+  const mkRes = () => ({ code: null, body: '', writeHead(c) { this.code = c }, end(t) { this.body = t } })
+  const fakeReq = (method, url, body) => ({
+    method,
+    url,
+    async *[Symbol.asyncIterator]() {
+      if (body) yield JSON.stringify(body)
+    },
+  })
+  const getChain = async (id) => {
+    const res = mkRes()
+    await route.handler(fakeReq('GET', '/api/dsh-torch/chains'), res)
+    return JSON.parse(res.body).chains.find((c) => c.id === id)
+  }
+
+  assert.equal((await getChain('a')).preset, '', '默认不钉')
+
+  const save = mkRes()
+  await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', preset: 'code' }), save)
+  assert.equal(save.code, 200, save.body)
+  const after = await getChain('a')
+  assert.equal(after.preset, 'code')
+  assert.deepEqual(after.thresholds, { warnPercent: 50, hardPercent: 55, custom: false }, '只改预设不该动阈值')
+
+  // 另一条链不受影响
+  assert.equal((await getChain('c')).preset, '', '别的链不该被牵连')
+
+  const clear = mkRes()
+  await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', preset: '' }), clear)
+  assert.equal((await getChain('a')).preset, '', 'preset 空串 = 回到继承')
+})
+
 test('链路接口：GET /api/dsh-torch/chains 给出两条并行链 + 我没在哪条', async () => {
   process.env.DSH_HOME = seededHome(CHAIN_SESSIONS)
   const ws = fakeWebServer()

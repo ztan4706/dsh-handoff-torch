@@ -108,6 +108,11 @@ window.__ModuleLoader__.load({
         color:inherit;border:1px solid transparent}
       [data-hoff-num]:hover{border-color:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.14))}
       [data-hoff-num]:focus{outline:none;border-color:var(--dsw-alias-accent,rgba(88,132,255,.5))}
+      [data-hoff-select]{box-sizing:border-box;max-width:240px;padding:2px 6px;border-radius:6px;font:inherit;
+        font-size:11.5px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.10));color:inherit;
+        border:1px solid transparent;cursor:pointer}
+      [data-hoff-select]:hover{border-color:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.14))}
+      [data-hoff-select]:focus{outline:none;border-color:var(--dsw-alias-accent,rgba(88,132,255,.5))}
       /* 收尾=橙黄，硬线=橙红：一眼分清哪个是提醒线、哪个是强制线 */
       [data-hoff-num][data-tone="warn"]{border-color:rgba(245,166,35,.55);background:rgba(245,166,35,.12);
         color:#ffc44d;font-weight:600}
@@ -365,6 +370,7 @@ window.__ModuleLoader__.load({
                       chain: c,
                       windowTokens: data?.compact?.window || data?.defaults?.window,
                       defaults: data?.defaults,
+                      presets: data?.presets || [],
                       onSave: saveThresholds,
                     }),
                 collapsed
@@ -490,7 +496,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function ChainThresholds({ chain, windowTokens, defaults, onSave }) {
+    function ChainThresholds({ chain, windowTokens, defaults, presets = [], onSave }) {
       // 宿主还没重启时 /chains 里没有 thresholds / compact：退回全局默认值，按钮照常能点（会报 404）。
       const th = {
         warnPercent: Number(chain.thresholds?.warnPercent ?? defaults?.warnPercent ?? 50),
@@ -560,6 +566,28 @@ window.__ModuleLoader__.load({
         'div',
         { 'data-hoff-thr': '', onClick: (e) => e.stopPropagation(), onMouseDown: (e) => e.stopPropagation() },
         h('div', { 'data-hoff-thr-title': '' }, '交接阈值：'),
+        h(
+          'div',
+          { 'data-hoff-thr-row': '' },
+          h('span', { 'data-hoff-thr-label': '' }, '接班预设：'),
+          h(
+            'select',
+            {
+              'data-hoff-select': '',
+              value: String(chain.preset || ''),
+              title: '这条链接班时起在哪个 agent 预设；「继承源会话」= 跟这一棒一样的预设',
+              onChange: (e) => {
+                const picked = e.target.value
+                run({ preset: picked })
+              },
+            },
+            h('option', { value: '' }, '继承源会话'),
+            ...presets.map((p) =>
+              h('option', { key: p.id, value: p.id }, p.name && p.name !== p.id ? `${p.name}（${p.id}）` : p.id),
+            ),
+          ),
+          h('span', { 'data-hoff-hint': '' }, chain.preset ? `（交接后起在 ${chain.preset}）` : '（不选 = 跟这一棒一样）'),
+        ),
         h(
           'div',
           { 'data-hoff-thr-row': '' },

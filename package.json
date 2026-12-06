@@ -1,6 +1,6 @@
 {
   "name": "dsh-handoff-torch",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "description": "Session handoff for DeepSeek Harness: at 65% it nudges the session to wrap up, at 70% it writes the handoff document, starts the successor with the same agent preset and permission preset, hands over the last assistant output, and archives the old session. Keeps a per-chain handoff timeline so parallel chains cannot take over each other's sessions.",

@@ -629,6 +629,7 @@ export function apply(ctx, config = {}) {
     for (const c of built.chains) {
       c.note = noteOf(c.id)
       c.thresholds = chainThresholds(c.id)
+      c.preset = chainPreset(c.id)
       c.compact = compactLineFor(windowOf(c.head) || windowOf(c.nodes[0]?.sessionId))
     }
     const pos = positionInChain(built, String(sessionId || ''))
@@ -718,6 +719,12 @@ export function apply(ctx, config = {}) {
       return { warnPercent, hardPercent, custom: true }
     }
     return { warnPercent: cfg.warnPercent, hardPercent: cfg.hardPercent, custom: false }
+  }
+
+  /** 这条链交接时要把下一棒钉在哪个预设（空 = 沿用源会话）。 */
+  function chainPreset(chainId) {
+    const s = state.chainSettings?.[String(chainId || '')]
+    return String(s?.preset || '').trim()
   }
 
   /** 这个会话属于哪条链；不在链上就返回空（用全局阈值）。 */
@@ -910,7 +917,7 @@ export function apply(ctx, config = {}) {
       : ''
     // 接班棒要的预设：本次调用的 preset 优先（只影响这一棒），其次配置里的默认，最后沿用源会话。
     // 为什么要有「本次」这一档：插件配置是**全机器**的，钉成 code 会把「DSH 维护」那条链也一起钉错。
-    const presetForChild = String(opts.preset || '').trim() || cfg.preset || preset
+    const presetForChild = String(opts.preset || '').trim() || chainPreset(chainIdFor(sessionId)) || cfg.preset || preset
     const cwd = cwdOf(agent)
     const room = roomOf(agent)
     const at = iso()
@@ -1668,7 +1675,21 @@ export function apply(ctx, config = {}) {
       const p = url.pathname.replace(new RegExp(`^${CHAIN_API}`), '') || '/'
       const method = String(req.method || 'GET').toUpperCase()
       if (method === 'GET' && (p === '/' || p === '/chains')) {
-        return sendJson(res, 200, { ok: true, ...chainsNow(url.searchParams.get('sessionId') || '') })
+        // 顺带把「可选的预设」列出来：面板上那个下拉要用，别让客户端自己去猜有哪些。
+        let presets = []
+        try {
+          const roster = (await presets()?.list?.()) || []
+          presets = roster
+            .map((x) => ({ id: String(x?.id || ''), name: String(x?.name || x?.id || '') }))
+            .filter((x) => x.id !== '')
+        } catch {
+          /* 列不出来就不列：面板会退化成「只显示继承」 */
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          presets,
+          ...chainsNow(url.searchParams.get('sessionId') || ''),
+        })
       }
       // 备注：{ chainId, text }，空文本等于删掉这条。备注属于「链」，不属于单个会话。
       if (method === 'POST' && p === '/note') {
@@ -1683,33 +1704,47 @@ export function apply(ctx, config = {}) {
         event({ kind: 'note', chainId, chars: text.length })
         return sendJson(res, 200, { ok: true, chainId, note: text })
       }
-      // 每条链的交接阈值：{ chainId, warnPercent, hardPercent }。
-      // 两个值都不给（或 reset: true）= 恢复默认，删掉这条链的设置。
+      // 每条链的设置：{ chainId, warnPercent, hardPercent, preset }。
+      //   · `reset: true` 或两个阈值都不给 = 整条链恢复默认（阈值 + 预设一起清）。
+      //   · 只给 `preset` = 只改预设（`''` = 回到「继承源会话」），阈值不动。
       if (method === 'POST' && p === '/thresholds') {
         const body = await readBody(req)
         const chainId = String(body.chainId || '').trim()
         if (!chainId) return sendJson(res, 400, { ok: false, error: 'chainId 不能为空' })
-        if (body.reset === true || body.warnPercent == null || body.hardPercent == null) {
+        const hasPreset = body.preset !== undefined
+        const hasNumbers = body.warnPercent != null && body.hardPercent != null
+        if (body.reset === true || (!hasPreset && !hasNumbers)) {
           delete state.chainSettings[chainId]
           persist()
           event({ kind: 'thresholds-reset', chainId })
-          return sendJson(res, 200, { ok: true, chainId, thresholds: chainThresholds(chainId) })
+          return sendJson(res, 200, { ok: true, chainId, thresholds: chainThresholds(chainId), preset: chainPreset(chainId) })
         }
-        const warnPercent = Math.round(Number(body.warnPercent) * 10) / 10
-        const hardPercent = Math.round(Number(body.hardPercent) * 10) / 10
-        if (!Number.isFinite(warnPercent) || !Number.isFinite(hardPercent)) {
-          return sendJson(res, 400, { ok: false, error: '阈值要是数字' })
+        const next = { ...(state.chainSettings[chainId] || {}) }
+        if (hasNumbers) {
+          const warnPercent = Math.round(Number(body.warnPercent) * 10) / 10
+          const hardPercent = Math.round(Number(body.hardPercent) * 10) / 10
+          if (!Number.isFinite(warnPercent) || !Number.isFinite(hardPercent)) {
+            return sendJson(res, 400, { ok: false, error: '阈值要是数字' })
+          }
+          if (warnPercent < 1 || warnPercent > 98 || hardPercent > 99) {
+            return sendJson(res, 400, { ok: false, error: '阈值要在 1~99 之间' })
+          }
+          if (hardPercent <= warnPercent) {
+            return sendJson(res, 400, { ok: false, error: '硬线要大于动笔线' })
+          }
+          next.warnPercent = warnPercent
+          next.hardPercent = hardPercent
         }
-        if (warnPercent < 1 || warnPercent > 98 || hardPercent > 99) {
-          return sendJson(res, 400, { ok: false, error: '阈值要在 1~99 之间' })
+        if (hasPreset) {
+          const wanted = String(body.preset || '').trim()
+          if (wanted === '') delete next.preset
+          else next.preset = wanted
         }
-        if (hardPercent <= warnPercent) {
-          return sendJson(res, 400, { ok: false, error: '硬线要大于动笔线' })
-        }
-        state.chainSettings[chainId] = { warnPercent, hardPercent, updatedAt: iso() }
+        next.updatedAt = iso()
+        state.chainSettings[chainId] = next
         persist()
-        event({ kind: 'thresholds', chainId, warnPercent, hardPercent })
-        return sendJson(res, 200, { ok: true, chainId, thresholds: chainThresholds(chainId) })
+        event({ kind: 'chain-settings', chainId, preset: chainPreset(chainId) })
+        return sendJson(res, 200, { ok: true, chainId, thresholds: chainThresholds(chainId), preset: chainPreset(chainId) })
       }
       return sendJson(res, 404, { ok: false, error: 'no such route: ' + p })
     } catch (err) {
