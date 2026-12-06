@@ -68,6 +68,9 @@
     handoffDir: ''      # 空 = <DSH_HOME>/storages/dsh-torch/handoffs
     registryPath: ''    # 可选：接班 prompt 里提醒登记会话的那份表
     forcePermission: '' # 空 = 跟旧会话走
+    model: ''           # 交接棒要起在哪个模型；空 = 跟当时的全局默认
+    modelProvider: ''   # 与 model 配套
+    reasoningEffort: '' # 思考强度；空 = 不钉
     readHint: ''        # 可选：接班时先读什么（项目自己的启动约定）
     handoffHint: ''     # 可选：提醒线里“怎么写交接”的那一句
     roomRoot: ''        # 房主协议适用范围；空 = 不校验（老行为）

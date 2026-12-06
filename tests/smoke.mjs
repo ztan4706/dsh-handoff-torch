@@ -8,7 +8,9 @@ import path from 'node:path'
 
 function fakeContext({ pressure, permission = 'danger-full-access', noController = false, existing = {}, webServer = null } = {}) {
   const handlers = {}
-  const calls = { schedule: [], registered: [], defs: [], archived: [], archivedVia: [], renamed: [], permissions: [] }
+  const calls = { schedule: [], registered: [], defs: [], archived: [], archivedVia: [], renamed: [], permissions: [], modelSaves: [] }
+  // 全局默认模型：真实宿主里 `agentDefaultModel.saveSelection` 会写 profile 配置。
+  const modelState = { current: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' } }
   const live = [{ id: 'session-old' }]
   const cleanups = []
   const ctx = {
@@ -29,6 +31,13 @@ function fakeContext({ pressure, permission = 'danger-full-access', noController
           set: (session, preset) => calls.permissions.push([session?.id, preset]),
         },
         agentPresets: { composedPreset: () => 'cordis' },
+        agentDefaultModel: {
+          currentSelection: () => ({ ...modelState.current }),
+          saveSelection: async (next) => {
+            calls.modelSaves.push(next)
+            modelState.current = next
+          },
+        },
         agents: { get: (id) => ({ session: { id, header: { agentPreset: 'cordis' } } }) },
         workspaceRegistry: {
           archiveSession: async (id) => {
@@ -834,4 +843,40 @@ test('撞棒闸：刚往手工交接目录写过东西的会话，handoff_now �
   assert.equal(forced.ok, true, JSON.stringify(forced))
   const doc = fs.readFileSync(forced.docPath, 'utf8')
   assert.match(doc, /## 撞棒提示/)
+})
+
+test('交接模型：起棒前钉到配置值，起完还原全局默认', async () => {
+  const { calls } = await load(
+    { dryRun: false, settleMs: 5, model: 'deepseek-flash', modelProvider: 'deepseek-account', reasoningEffort: 'low' },
+    { pressure: 600_000 },
+  )
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  const out = await def.execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(out.to, 'session-new')
+  assert.equal(calls.modelSaves.length, 2, '钉一次、还原一次')
+  assert.equal(calls.modelSaves[0].model, 'deepseek-flash')
+  assert.equal(calls.modelSaves[0].reasoningEffort, 'low')
+  assert.equal(calls.modelSaves[1].reasoningEffort, 'high', '还原成起棒前的值')
+
+  const doc = fs.readFileSync(out.docPath, 'utf8')
+  assert.match(doc, /模型：`deepseek-account\/deepseek-flash · low`/)
+  assert.ok(calls.defs.some((d) => d.name === 'handoff_now'))
+})
+
+test('交接模型：没配就不碰全局默认', async () => {
+  const { calls } = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  await def.execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.deepEqual(calls.modelSaves, [])
+})
+
+test('路人房间：forcePermission 不越界，继承源会话的权限', async () => {
+  const { calls } = await load(
+    { dryRun: false, settleMs: 5, roomRoot: '/workspace/demo', forcePermission: 'danger-full-access' },
+    { pressure: 600_000, permission: 'workspace-write' },
+  )
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  await def.execute({ force: true }, { agent: fakeAgent('session-out', '/elsewhere/proj') })
+  assert.equal(calls.permissions.length, 1)
+  assert.equal(calls.permissions[0][1], 'workspace-write', '路人不该被拉成 danger-full-access')
 })

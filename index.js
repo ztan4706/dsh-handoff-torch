@@ -159,6 +159,13 @@ export function apply(ctx, config = {}) {
     // 为什么需要：新会话由 schedule 拉起，第一轮可能在我们拷权限之前就跑起来了，
     // 加上 profile 默认可能是 workspace-write + ask，没人盯着会卡在审批上。
     forcePermission: String(config.forcePermission || '').trim(),
+    // 1.2.0：交接棒要起在哪个模型上（空 = 跟当时的全局默认走）。
+    // 为什么需要：模型选择是**全局默认**，谁在顶栏切过一次，之后起的会话都跟着走——
+    // 「DSH 维护」那条链就因为这样两次起在了千问上。schedule 的 create 只认 cwd/agentPreset，
+    // 没有模型字段，所以只能借「全局默认」这一道闸：起棒前改成目标值，起完立刻还原。
+    model: String(config.model || '').trim(),
+    modelProvider: String(config.modelProvider || '').trim(),
+    reasoningEffort: String(config.reasoningEffort || '').trim(),
     // 会话登记表是可选的：不配就不在 prompt 里提这一句。
     registryPath: String(config.registryPath || ''),
     // 接班时「先读什么」由每个项目自己说（空 = 通用说法）。
@@ -893,6 +900,10 @@ export function apply(ctx, config = {}) {
     const preset = presetOf(agent)
     const presetSources = presetSourcesOf(agent)
     const permission = permissionOf(agent)
+    // 1.2.0：配置里要这一棒起在哪个模型上（空 = 不钉，跟当时的全局默认）。
+    const modelWant = cfg.model
+      ? `${cfg.modelProvider ? cfg.modelProvider + '/' : ''}${cfg.model}${cfg.reasoningEffort ? ' · ' + cfg.reasoningEffort : ''}`
+      : ''
     const cwd = cwdOf(agent)
     const room = roomOf(agent)
     const at = iso()
@@ -924,6 +935,7 @@ export function apply(ctx, config = {}) {
       chainTotal,
       scope: room.scope,
       cwd,
+      model: modelWant,
     })
 
     try {
@@ -994,9 +1006,47 @@ export function apply(ctx, config = {}) {
       chainIndex,
       chainTotal,
       scope: room.scope,
+      model: modelWant,
     })
 
     let newId = null
+    // 起棒前把默认模型钉到配置值；起完（finally）无论成败都还原。
+    let modelPin = null
+    if (cfg.model || cfg.reasoningEffort) {
+      try {
+        const dm = ctx.get?.('agentDefaultModel')
+        if (dm && typeof dm.currentSelection === 'function' && typeof dm.saveSelection === 'function') {
+          const prev = dm.currentSelection()
+          const next = { ...prev }
+          if (cfg.model) next.model = cfg.model
+          if (cfg.modelProvider) next.provider = cfg.modelProvider
+          if (cfg.reasoningEffort) next.reasoningEffort = cfg.reasoningEffort
+          await dm.saveSelection(next)
+          modelPin = { dm, prev, next }
+          event({ kind: 'model-pin', sessionId, from: prev, to: next })
+        } else {
+          warn('配了交接模型，但拿不到 agentDefaultModel —— 这一棒按当时的默认值起')
+        }
+      } catch (err) {
+        warn('钉交接模型失败（这一棒按默认值起）：' + err.message)
+        event({ kind: 'error', where: 'model-pin', sessionId, message: String(err.message || err) })
+      }
+    }
+    const restoreModelPin = async () => {
+      if (!modelPin) return
+      const { dm, prev, next } = modelPin
+      modelPin = null
+      try {
+        await dm.saveSelection(prev)
+        event({ kind: 'model-restore', sessionId, to: prev })
+      } catch (err) {
+        warn(
+          `还原默认模型失败，现在默认是 ${JSON.stringify(next)}（想要 ${JSON.stringify(prev)}）：` + err.message,
+        )
+        event({ kind: 'error', where: 'model-restore', message: String(err.message || err) })
+      }
+    }
+
     try {
       const before = new Set((sessions()?.list?.() || []).map((s) => String(s.id)))
       const create = {}
@@ -1029,13 +1079,19 @@ export function apply(ctx, config = {}) {
     } catch (err) {
       warn('起接班失败：' + err.message)
       event({ kind: 'error', where: 'create-successor', sessionId, message: String(err.message || err) })
+    } finally {
+      // 起完（或失败）立刻把默认模型还原：这一闸是全局的，不能一直按着。
+      await restoreModelPin()
     }
 
-    if (newId && (permission || cfg.forcePermission)) {
+    // 1.2.0：forcePermission 只对房主房间生效。替别人的房间放宽权限，方向不对——
+    // 路人继承源会话的权限，想跨房间强开要显式配 forcePermissionAllRooms。
+    const forcedPermission = room.scope === 'stranger' && config.forcePermissionAllRooms !== true ? '' : cfg.forcePermission
+    if (newId && (permission || forcedPermission)) {
       try {
         const next = agents()?.get?.(newId)
         if (next?.session) {
-          const want = cfg.forcePermission || permission
+          const want = forcedPermission || permission
           permissions()?.set?.(next.session, want)
           event({ kind: 'permission', from: sessionId, to: newId, preset: want })
         }
@@ -1072,6 +1128,12 @@ export function apply(ctx, config = {}) {
             `| 新会话 header | \`${got.header || '?'}\` |`,
             `| 新会话 projcache | \`${got.projcache || '（还没写过；第一轮收尾后才有）'}\` |`,
             `| 核验 | ${presetCheck.ok ? '一致' : '**不一致——接班先按实际值判断自己的身份**'} |`,
+            ...(modelWant
+              ? [
+                  `| 模型（钉的） | \`${modelWant}\` |`,
+                  '| 模型闸 | 起棒前改全局默认、起完已还原；模型没有「按会话」的写口 |',
+                ]
+              : []),
             '',
           ].join('\n'),
           'utf8',
