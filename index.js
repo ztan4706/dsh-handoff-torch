@@ -159,6 +159,10 @@ export function apply(ctx, config = {}) {
     // 为什么需要：新会话由 schedule 拉起，第一轮可能在我们拷权限之前就跑起来了，
     // 加上 profile 默认可能是 workspace-write + ask，没人盯着会卡在审批上。
     forcePermission: String(config.forcePermission || '').trim(),
+    // 1.2.1：接班棒用哪个预设（空 = 沿用源会话）。
+    // 为什么要能强制：源会话跑的是 cordis，接力后还是 cordis；想让它从某一棒起换成精简预设，
+    // 只能在这里钉。
+    preset: String(config.preset || '').trim(),
     // 1.2.0：交接棒要起在哪个模型上（空 = 跟当时的全局默认走）。
     // 为什么需要：模型选择是**全局默认**，谁在顶栏切过一次，之后起的会话都跟着走——
     // 「DSH 维护」那条链就因为这样两次起在了千问上。schedule 的 create 只认 cwd/agentPreset，
@@ -904,6 +908,8 @@ export function apply(ctx, config = {}) {
     const modelWant = cfg.model
       ? `${cfg.modelProvider ? cfg.modelProvider + '/' : ''}${cfg.model}${cfg.reasoningEffort ? ' · ' + cfg.reasoningEffort : ''}`
       : ''
+    // 接班棒要的预设：配置钉了就用配置，否则沿用源会话。
+    const presetForChild = cfg.preset || preset
     const cwd = cwdOf(agent)
     const room = roomOf(agent)
     const at = iso()
@@ -1051,7 +1057,7 @@ export function apply(ctx, config = {}) {
       const before = new Set((sessions()?.list?.() || []).map((s) => String(s.id)))
       const create = {}
       if (cwd) create.cwd = cwd
-      if (preset) create.agentPreset = preset
+      if (presetForChild) create.agentPreset = presetForChild
       const task = await ctx.schedule.create({
         title: 'dsh-torch 接班',
         prompt,
@@ -1108,11 +1114,16 @@ export function apply(ctx, config = {}) {
       try {
         const got = readPresetOfSession(newId)
         const observed = got.projcache || got.header
-        presetCheck = { want: preset, header: got.header, projcache: got.projcache, ok: !preset || observed === preset }
+        presetCheck = {
+          want: presetForChild,
+          header: got.header,
+          projcache: got.projcache,
+          ok: !presetForChild || observed === presetForChild,
+        }
         event({ kind: 'preset-check', sessionId: newId, ...presetCheck })
         if (!presetCheck.ok) {
           warn(
-            `起棒核对：想要预设 ${preset || '?'}，新会话实际 ${observed || '?'}` +
+            `起棒核对：想要预设 ${presetForChild || '?'}，新会话实际 ${observed || '?'}` +
               `（header ${got.header || '?'} / projcache ${got.projcache || '?'}）`,
           )
         }
@@ -1124,7 +1135,7 @@ export function apply(ctx, config = {}) {
             '',
             '| 项 | 值 |',
             '| --- | --- |',
-            `| 想要预设 | \`${preset || '?'}\` |`,
+            `| 想要预设 | \`${presetForChild || '?'}\` |`,
             `| 新会话 header | \`${got.header || '?'}\` |`,
             `| 新会话 projcache | \`${got.projcache || '（还没写过；第一轮收尾后才有）'}\` |`,
             `| 核验 | ${presetCheck.ok ? '一致' : '**不一致——接班先按实际值判断自己的身份**'} |`,

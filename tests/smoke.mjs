@@ -880,3 +880,17 @@ test('路人房间：forcePermission 不越界，继承源会话的权限', asyn
   assert.equal(calls.permissions.length, 1)
   assert.equal(calls.permissions[0][1], 'workspace-write', '路人不该被拉成 danger-full-access')
 })
+
+test('接班预设：配置里钉了就用它，不钉就沿用源会话', async () => {
+  const picked = await load({ dryRun: false, settleMs: 5, preset: 'code' }, { pressure: 600_000 })
+  const defA = picked.calls.defs.find((d) => d.name === 'handoff_now')
+  await defA.execute({ force: true }, { agent: fakeAgent('session-old') })
+  const createA = picked.calls.schedule.find((c) => c.op === 'create' && c.req?.target?.kind === 'new_once')
+  assert.equal(createA.req.target.create.agentPreset, 'code', '钉了 code 就该用它')
+
+  const inherited = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const defB = inherited.calls.defs.find((d) => d.name === 'handoff_now')
+  await defB.execute({ force: true }, { agent: fakeAgent('session-old') })
+  const createB = inherited.calls.schedule.find((c) => c.op === 'create' && c.req?.target?.kind === 'new_once')
+  assert.equal(createB.req.target.create.agentPreset, 'cordis', '不钉就沿用源会话的预设')
+})
