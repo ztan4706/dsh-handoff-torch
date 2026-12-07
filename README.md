@@ -99,6 +99,7 @@ successor session automatically at the hard line. Thresholds are percentages of 
     eventsMaxLines: 2000         # events.jsonl 超过 2MB 时只留最近 N 行
     handoffRetentionDays: 0      # >0 时清理默认 handoffs 目录里超过 N 天的文档（自定义 handoffDir 不动）
     maxChains: 200               # state 只留最近 N 条已归档链；0 = 不裁（在役链永远保留）
+    handoffSubagents: false      # 子代理 / 侧会话是否也参与交接
 ```
 
 `readHint` / `registryPath` / `handoffHint` 是给不同工作区留的钩子：插件本身不假设你有固定的启动文件、状态文件或某一份登记表，这些由配置说。
@@ -185,8 +186,10 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 - 新会话应先调 `handoff_wait`：它只看「这一轮结束没有」，不看「文档写好了没有」——文档在起下一棒之前就写好了。
 - **交接配置按房间分桶**：没配 `roomRoot` 的安装保持老行为（一份配置对所有工作区生效）；
   配了之后，屋外会话不再写房主目录、也不套用房主的 `readHint`。交接文档「附」表里标着「协议来源：房主 / 路人」。
-- **撞棒闸**：会话里出现往 `manualHandoffDirs` 写的工具调用（15 分钟窗口内），`handoff_now` 会拒绝并要求 `force: true`，
-  硬线自动交接则把「撞棒提示」写进文档；那种情况下先确认手工那一棒，别两边都当真。
+- **撞棒闸**：会话里出现往 `manualHandoffDirs` **写**的工具调用（write / edit / apply_patch，15 分钟窗口内），
+  `handoff_now` 会拒绝并要求 `force: true`；硬线自动交接会**暂停起棒**并投提醒。那种情况下先确认手工那一棒。
+- **子代理 / 侧会话**默认不参与交接（`handoffSubagents: false`）：给 delegated child 起接班再归档，
+  等于把委派掐在半路。
 - DSH 压缩线是按 `dsh-compaction-basic` 的默认参数算的展示值；profile 真改过压缩参数时以 DSH 为准。
 - 链路图不另存真相：`state.json` 里的交接边就是唯一来源，删了它历史就没了。
 

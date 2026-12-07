@@ -201,6 +201,9 @@ export function apply(ctx, config = {}) {
     handoffRetentionDays: Number(config.handoffRetentionDays) > 0 ? Number(config.handoffRetentionDays) : 0,
     // 1.5.6：state 只留最近 N 条链（在役链永远保留）；0 = 不裁。
     maxChains: Number(config.maxChains) >= 0 ? Number(config.maxChains) : 200,
+    // 1.5.7：子代理 / 侧会话默认不参与交接——给跑到硬线的 delegated child 起接班、
+    // 再把 child 归档，等于把委派掐在半路。确实要管就显式打开。
+    handoffSubagents: config.handoffSubagents === true,
   }
 
   // 1.5.4：enabled:false 就是「整个插件不在」——不注册工具、不挂面板、不碰 dsh-peer。
@@ -275,9 +278,54 @@ export function apply(ctx, config = {}) {
   function persist() {
     try {
       fs.mkdirSync(STORE_DIR, { recursive: true })
-      writeJsonAtomic(STATE_FILE, state)
+      withStateLock(() => writeJsonAtomic(STATE_FILE, state))
     } catch (err) {
       warn('state 写盘失败：' + err.message)
+    }
+  }
+
+  /**
+   * 1.5.7：desktop / web / headless 可能共用同一个 DSH_HOME。
+   * 两个进程同时整份覆盖 state.json 会互相抹掉链路史，所以写前拿一把锁文件；
+   * 拿不到就跳过这一次（下一次收尾还会写），锁超过 15 秒当残留清掉。
+   */
+  let lockWarned = false
+  function withStateLock(write) {
+    const lock = `${STATE_FILE}.lock`
+    let fd
+    try {
+      fd = fs.openSync(lock, 'wx')
+      fs.writeSync(fd, String(process.pid))
+    } catch {
+      try {
+        const st = fs.statSync(lock)
+        if (Date.now() - st.mtimeMs > 15_000) {
+          fs.unlinkSync(lock)
+          return withStateLock(write)
+        }
+      } catch {
+        /* 锁没了 / 查不到：下面走跳过 */
+      }
+      if (!lockWarned) {
+        lockWarned = true
+        warn('另一个 DSH 实例正在写 state.json，本次先跳过落盘')
+      }
+      return false
+    }
+    try {
+      write()
+      return true
+    } finally {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        /* ignore */
+      }
+      try {
+        fs.unlinkSync(lock)
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -382,9 +430,23 @@ export function apply(ctx, config = {}) {
     const abs = path.resolve(String(raw || ''))
     if (!abs.endsWith('.md')) return ''
     const inside = docRoots().some((root) => abs === root || abs.startsWith(root + path.sep))
-    // 路人房间的文档落 `<cwd>/.dsh/handoff/`：形状对就认，别把正常工作流也拦了。
+    if (inside) return abs
+    // 路人房间的文档落 `<cwd>/.dsh/handoff/`：形状对之外，还要看头几百字节是不是我们写的格式，
+    // 免得被改过的 state 借这个口子读任意 .md。
     const shape = /[\\/]\.dsh[\\/]handoff[\\/]/.test(abs)
-    return inside || shape ? abs : ''
+    if (!shape) return ''
+    try {
+      const fd = fs.openSync(abs, 'r')
+      try {
+        const buf = Buffer.alloc(400)
+        const n = fs.readSync(fd, buf, 0, 400, 0)
+        return /接力交接|交接文档/.test(buf.subarray(0, n).toString('utf8')) ? abs : ''
+      } finally {
+        fs.closeSync(fd)
+      }
+    } catch {
+      return ''
+    }
   }
 
   // 1.5.2：启动时做一次数据收缩（events 只留最近 N 行；文档清理默认关闭）。
@@ -422,17 +484,18 @@ export function apply(ctx, config = {}) {
       const to = state.sessions?.[id]?.handoff?.to
       if (to) keep.add(String(to))
     }
-    let removed = 0
+    const removedIds = []
     for (const id of Object.keys(state.sessions)) {
       if (keep.has(id)) continue
       delete state.sessions[id]
       if (state.pendingArchives) delete state.pendingArchives[id]
-      removed += 1
+      removedIds.push(id)
     }
     for (const id of Object.keys(state.titles || {})) if (!keep.has(id)) delete state.titles[id]
-    if (removed) {
+    for (const id of Object.keys(state.chainSettings || {})) if (!keep.has(id)) delete state.chainSettings[id]
+    if (removedIds.length) {
       persist()
-      log(`state 裁剪：移除 ${removed} 个旧会话（保留最近 ${cap} 条链）`)
+      log(`state 裁剪：移除 ${removedIds.length} 个旧会话（保留最近 ${cap} 条链）：${removedIds.join(', ')}`)
     }
   }
 
@@ -1345,9 +1408,18 @@ export function apply(ctx, config = {}) {
       log(`dryRun：到 ${pct}%，文档写到 ${docPath}，不建会话、不归档`)
       return { ok: true, dryRun: true, docPath }
     }
-    if (!cfg.autoStart) {
-      const th = opts.thresholds || { warnPercent: cfg.warnPercent, hardPercent: cfg.hardPercent }
-      await deliver(nudgeText('hard', pct, th, Number(pressure?.contextWindow || 0), room.handoffHint), sessionId)
+    // 1.5.7：autoStart 只闸「硬线自动起棒」，不该闸模型的显式 handoff_now。
+    // hardline 调用会传 autoStart:false；工具调用不传，照常真交接。
+    if (opts.autoStart === false) {
+      try {
+        await deliver(
+          `（dsh-torch：已到 **${pct}%** 硬线。自动接班已关（autoStart:false），交接文档已写到 \`${docPath}\`；` +
+            '要接班就打开 autoStart，或直接调 `handoff_now`。）',
+          sessionId,
+        )
+      } catch (err) {
+        warn('提醒投不进去：' + err.message)
+      }
       return { ok: true, autoStart: false, docPath }
     }
 
@@ -1427,7 +1499,8 @@ export function apply(ctx, config = {}) {
         break
       }
       // 1.5.4：优先用 run 返回的 sessionId；拿不到再退回「列表差集」。
-      const fromRun = String(runResult?.sessionId || runResult?.data?.sessionId || '')
+      // 1.5.7：预约的接班 id 在 target.sessionId 上（create 时就预留），不是顶层字段。
+      const fromRun = String(runResult?.target?.sessionId || runResult?.sessionId || runResult?.data?.sessionId || '')
       if (!newId && /^session-/.test(fromRun)) newId = fromRun
       for (let i = 0; i < 40 && !newId; i += 1) {
         const fresh = (sessions()?.list?.() || []).filter((s) => !before.has(String(s.id)) && String(s.id) !== sessionId)
@@ -1555,6 +1628,9 @@ export function apply(ctx, config = {}) {
     const agent = payload?.agent
     const sessionId = String(agent?.session?.id || '')
     if (!sessionId) return
+    // 1.5.7：子代理 / 侧会话不参与交接（它们没有稳定的工作区语义，归档会把委派掐断）。
+    const sessionHeader = agent?.session?.header
+    if (!cfg.handoffSubagents && (sessionHeader?.origin || Number(sessionHeader?.delegationDepth) > 0)) return
     // 1.0.1：这个会话说过要交接、但还欠一次归档 —— 它这一轮正在收尾，安排归档。
     if (pendingOf(sessionId)) schedulePendingArchive(sessionId)
 
@@ -1626,17 +1702,30 @@ export function apply(ctx, config = {}) {
         }
         return
       }
-      // dryRun 不算「这个会话已经交接过了」：否则只干跑过一次的会话就再也不会真交接
-      if (cfg.dryRun) {
-        row.dryRunAt = iso()
-      } else {
+      // 1.5.7：autoStart:false 时硬线只提醒、不记「已交接」，否则下一轮直接 return，
+      // 会话会一路跑到压缩线，而且 handoff_now 也会被 handedAt 挡住。
+      const willStart = cfg.autoStart && !cfg.dryRun
+      if (cfg.dryRun) row.dryRunAt = iso()
+      else if (willStart) {
         row.handedAt = iso()
         state.lastHandoffAt = Date.now()
-      }
+      } else row.nudgedAt = iso()
       persist()
-      const out = await runHandoff(agent, pressure, pct, `到线 ${pct}%（硬线 ${thresholds.hardPercent}%）`, '', {
-        thresholds,
-      })
+      let out
+      try {
+        out = await runHandoff(agent, pressure, pct, `到线 ${pct}%（硬线 ${thresholds.hardPercent}%）`, '', {
+          thresholds,
+          autoStart: cfg.autoStart,
+        })
+      } catch (err) {
+        if (!cfg.dryRun) {
+          delete row.handedAt
+          delete state.lastHandoffAt
+        }
+        event({ kind: 'handoff-failed', level: 'hard', sessionId, pct, error: String(err?.message || err) })
+        persist()
+        return
+      }
       if (!out.ok) {
         // 1.5.4：起棒失败不能留「已交接」——否则下一轮直接 return，会话一路跑到压缩线。
         if (!cfg.dryRun) {
@@ -1661,15 +1750,17 @@ export function apply(ctx, config = {}) {
         }
         return
       }
-      row.handoff = {
-        at: iso(),
-        docPath: out.docPath,
-        to: out.to || null,
-        dryRun: Boolean(out.dryRun),
-        pct,
-        tokens: Number(pressure?.pressureTokens || 0),
+      if (out.to) {
+        row.handoff = {
+          at: iso(),
+          docPath: out.docPath,
+          to: out.to,
+          dryRun: Boolean(out.dryRun),
+          pct,
+          tokens: Number(pressure?.pressureTokens || 0),
+        }
+        state.lastHandoffTo = out.to
       }
-      if (out.to) state.lastHandoffTo = out.to
       persist()
       return
     }
@@ -1895,7 +1986,7 @@ export function apply(ctx, config = {}) {
   reg({
     name: 'handoff_now',
     description:
-      'Hand this session over NOW instead of waiting for the 70% hard line: writes the handoff doc, starts the successor with the same preset and permission, re-points scheduled tasks, archives this session and records the chain edge. Use it around 65% when the work sits at a clean stopping point.',
+      "Hand this session over NOW instead of waiting for the chain's hard line (55% by default): writes the handoff doc, starts the successor with the same preset and permission, re-points scheduled tasks, archives this session and records the chain edge. Use it around the warn line (50% by default) when the work sits at a clean stopping point.",
     parameters: {
       type: 'object',
       properties: {
@@ -1906,7 +1997,7 @@ export function apply(ctx, config = {}) {
         },
         force: {
           type: 'boolean',
-          description: 'Allow handing off below the 65% warn line, or handing the same session over twice.',
+          description: "Allow handing off below the chain's warn line (50% by default), or handing the same session over twice.",
         },
         dryRun: {
           type: 'boolean',
@@ -1958,13 +2049,24 @@ export function apply(ctx, config = {}) {
         state.lastHandoffAt = Date.now()
         persist()
       }
-      const out =
-        (await runHandoff(agent, pressure, pct, reason, String(args.summary || ''), {
-          dryRun: args.dryRun === true,
-          thresholds: th,
-          preset: String(args.preset || '').trim(),
-        })) ||
-        {}
+      let out
+      try {
+        out =
+          (await runHandoff(agent, pressure, pct, reason, String(args.summary || ''), {
+            dryRun: args.dryRun === true,
+            thresholds: th,
+            preset: String(args.preset || '').trim(),
+          })) || {}
+      } catch (err) {
+        // 抛错也要把「已交接」撤掉，不然这个会话以后再也调不动 handoff_now。
+        if (!wantDry) {
+          delete row.handedAt
+          delete state.lastHandoffAt
+          persist()
+        }
+        event({ kind: 'handoff-now-failed', sessionId, pct, error: String(err?.message || err) })
+        throw err
+      }
       if (out.dryRun) {
         row.dryRunAt = iso()
         persist()
@@ -2194,6 +2296,17 @@ export function apply(ctx, config = {}) {
         }
         if (hasPreset) {
           const wanted = String(body.preset || '').trim()
+          // 1.5.7：预设名写错会让每次硬线 create 都被拒、每轮重试——先对名单。
+          if (wanted) {
+            try {
+              const roster = (await presets()?.list?.()) || null
+              if (Array.isArray(roster) && roster.length > 0 && !roster.some((p) => String(p?.id) === wanted)) {
+                return sendJson(res, 400, { ok: false, error: `没有这个预设：${wanted}` })
+              }
+            } catch {
+              /* 拿不到名单就放行（老宿主 / 服务没起） */
+            }
+          }
           if (wanted === '') delete next.preset
           else next.preset = wanted
         }
@@ -2211,7 +2324,9 @@ export function apply(ctx, config = {}) {
       }
       return sendJson(res, 404, { ok: false, error: 'no such route: ' + p })
     } catch (err) {
-      return sendJson(res, 500, { ok: false, error: String(err?.message ?? err) })
+      // 1.5.7：别把带绝对路径的异常原文回给浏览器；细节进日志。
+      warn('链路接口出错：' + String(err?.message ?? err))
+      return sendJson(res, 500, { ok: false, error: '内部错误（详情见 DSH 日志）' })
     }
   }
 

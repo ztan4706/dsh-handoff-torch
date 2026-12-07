@@ -369,14 +369,9 @@ window.__ModuleLoader__.load({
           h('button', { 'data-hoff-btn': '', onClick: () => setResetAllOpen(true) }, '恢复全局默认'),
         ),
         snap.error
-          ? h(
-              'div',
-              { 'data-hoff-msg': '', 'data-tone': 'err' },
-              `读不到链路：${snap.error}` +
-                (String(snap.error).includes('404')
-                  ? '\n接口没挂上——宿主侧没注册 /api/dsh-torch，重启后还在就查 handoff_status().panel。'
-                  : ''),
-            )
+          ? String(snap.error).includes('404')
+            ? h('div', { 'data-hoff-empty': '' }, '交接插件未启用（或面板接口没挂上）。')
+            : h('div', { 'data-hoff-msg': '', 'data-tone': 'err' }, `读不到链路：${snap.error}`)
           : null,
         ordered.length === 0
           ? h(

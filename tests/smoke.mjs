@@ -164,6 +164,38 @@ test('第三方默认：不写 autoStart 时到硬线只提醒，不自动起棒
   await fake.handlers['agent/turn-stopping']({ agent: fakeAgent('session-default-off') })
   const created = fake.calls.schedule.filter((c) => c.op === 'create' && c.req?.target?.kind === 'new_once')
   assert.equal(created.length, 0, '默认不该自动起棒')
+  const st = JSON.parse(fs.readFileSync(path.join(home, 'storages', 'dsh-torch', 'state.json'), 'utf8'))
+  assert.equal(st.sessions['session-default-off']?.handedAt, undefined, '只提醒不该标已交接')
+  assert.ok(st.sessions['session-default-off']?.nudgedAt, '要记一次提醒过')
+})
+
+test('autoStart:false 只闸自动接班：模型显式 handoff_now 仍然真交接', async () => {
+  const { calls } = await load({ dryRun: false, autoStart: false, settleMs: 5 }, { pressure: 650_000 })
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  const out = await def.execute({ force: true }, { agent: fakeAgent('session-explicit') })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  assert.equal(out.to, 'session-new')
+  assert.ok(calls.schedule.some((c) => c.op === 'create' && c.req?.target?.kind === 'new_once'))
+})
+
+test('接班 id 用 schedule.run 的 target.sessionId，不靠列表差集猜', async () => {
+  const fake = await load({ dryRun: false, autoStart: true, settleMs: 5 }, { pressure: 650_000 })
+  fake.ctx.schedule.create = async (req) => {
+    fake.calls.schedule.push({ op: 'create', req })
+    return { id: 'task-target' }
+  }
+  fake.ctx.schedule.run = async () => ({ code: 'ok', target: { sessionId: 'session-picked' } })
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_now')
+  const out = await def.execute({ force: true }, { agent: fakeAgent('session-claimer') })
+  assert.equal(out.to, 'session-picked')
+})
+
+test('子代理 / 侧会话默认不参与交接', async () => {
+  const { handlers, calls } = await load({ dryRun: false, autoStart: true }, { pressure: 650_000 })
+  const child = fakeAgent('session-child')
+  child.session.header = { cwd: '/workspace/demo', agentPreset: 'cordis', origin: 'subagent' }
+  await handlers['agent/turn-stopping']({ agent: child })
+  assert.equal(calls.schedule.filter((c) => c.op === 'create' && c.req?.target?.kind === 'new_once').length, 0)
 })
 
 test('package.json 没有 BOM：宿主按 JSON 解析，BOM 会让插件装不上', () => {

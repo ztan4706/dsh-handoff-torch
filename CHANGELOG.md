@@ -1,5 +1,29 @@
 # 变更日志
 
+## 1.5.7 — 2026-12-07
+
+**第二轮独立审计的修复。** 这一轮先修「默认配置下交接链走不通」这条 P0，再补 P1/P2。
+
+- **P0：`autoStart:false` 不再闸住 `handoff_now`。** 1.5.0 把 `autoStart` 默认设成 false 时，
+  顺手把它当成「整个交接开关」用了——默认安装下模型按提醒调 `handoff_now` 也只得到 `ok:false`。
+  现在 `autoStart` 只闸「硬线自动起棒」，显式工具调用一律真交接（仍受 `dryRun` 管）。
+- **P0：只提醒的硬线不再标 `handedAt`**，改记 `nudgedAt`；否则这个会话以后硬线直接 return、
+  `handoff_now` 也被「已经交接过」挡住，只能一路跑到压缩线。提醒文案也改成「自动接班已关，要接班请开 autoStart 或调 handoff_now」。
+- **P0：工具描述里的 70% / 65% 改成 50% / 55%**（1.5.0 只清了头注释，漏了模型看得到的 description）。
+- **P0：接班 id 读 `schedule.run` 的 `target.sessionId`**（create 时预留的那个），不是顶层字段；
+  1.5.4 写的 `runResult.sessionId` 是死代码，实际还在靠列表差集猜。
+- **P0：子代理 / 侧会话默认不交接**（`handoffSubagents: false`）：给 delegated child 起接班再归档，
+  等于把委派掐在半路。
+- **P1：`state.json` 写前拿锁**：desktop / web / headless 共用 DSH_HOME 时，两个进程整份覆盖会互相抹掉链路史；
+  拿不到锁就跳过这次落盘（锁 15 秒当残留）。
+- **P1：`runHandoff` 抛错也撤 `handedAt`**（硬线和 `handoff_now` 两个调用点都兜住）。
+- **P1：`safeDocPath` 的 `.dsh/handoff` 兜底加内容校验**：头 400 字节得是「接力交接 / 交接文档」格式，
+  被改过的 state 不能再借它读任意 `.md`。
+- **P2**：`preset` 写错直接 400（对 `agentPresets.list()`）；500 回通用文案；客户端 404 安静显示
+  「插件未启用」；`maxChains` 顺带清孤儿 `chainSettings` 并在日志里列被删 id；README 的撞棒说明改成「暂停起棒」。
+- 冒烟 49 → 52（新增：显式 `handoff_now` 不受 autoStart 影响、只提醒不标已交接、
+  `target.sessionId` 认领、子代理跳过）。
+
 ## 1.5.6 — 2026-12-07
 
 **补完审计里剩下的三项：撞棒闸、state 增长、任务分页。**
