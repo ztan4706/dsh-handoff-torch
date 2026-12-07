@@ -166,6 +166,12 @@ test('第三方默认：不写 autoStart 时到硬线只提醒，不自动起棒
   assert.equal(created.length, 0, '默认不该自动起棒')
 })
 
+test('package.json 没有 BOM：宿主按 JSON 解析，BOM 会让插件装不上', () => {
+  const buf = fs.readFileSync(new URL('../package.json', import.meta.url))
+  assert.notEqual(buf[0], 0xef, 'package.json 开头不该有 BOM')
+  JSON.parse(buf.toString('utf8'))
+})
+
 test('工具必须带 output{schema,render}——DSH 0.2.2-rc.5 缺了直接拒绝加载', async () => {
   const { calls } = await load({ dryRun: true }, { pressure: 141_397 })
   for (const name of [
