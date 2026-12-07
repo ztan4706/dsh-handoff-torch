@@ -475,7 +475,16 @@ test('每条链的接班预设：单独存、单独清，不碰阈值', async ()
   assert.equal(save.code, 200, save.body)
   const after = await getChain('a')
   assert.equal(after.preset, 'code')
-  assert.deepEqual(after.thresholds, { warnPercent: 50, hardPercent: 55, custom: false }, '只改预设不该动阈值')
+  assert.deepEqual(
+    after.thresholds,
+    {
+      warnPercent: 50,
+      hardPercent: 55,
+      custom: false,
+      chainDefault: { warnPercent: 50, hardPercent: 55, source: 'config' },
+    },
+    '只改预设不该动阈值',
+  )
 
   // 另一条链不受影响
   assert.equal((await getChain('c')).preset, '', '别的链不该被牵连')
@@ -737,7 +746,16 @@ test('每条链的阈值：接口存盘 / 读回 / 校验 / 恢复默认；顺�
 
   let data = await getChains()
   let chain = data.chains.find((c) => c.id === 'a')
-  assert.deepEqual(chain.thresholds, { warnPercent: 50, hardPercent: 55, custom: false }, '默认吃全局 50/55')
+  assert.deepEqual(
+    chain.thresholds,
+    {
+      warnPercent: 50,
+      hardPercent: 55,
+      custom: false,
+      chainDefault: { warnPercent: 50, hardPercent: 55, source: 'config' },
+    },
+    '默认吃全局 50/55',
+  )
   assert.equal(chain.compact.tokens, 727040)
   assert.equal(chain.compact.ratio, 69.3)
   assert.equal(data.defaults.budget, 500000)
@@ -747,7 +765,12 @@ test('每条链的阈值：接口存盘 / 读回 / 校验 / 恢复默认；顺�
   assert.equal(save.code, 200, save.body)
   data = await getChains()
   chain = data.chains.find((c) => c.id === 'a')
-  assert.deepEqual(chain.thresholds, { warnPercent: 50, hardPercent: 60, custom: true })
+  assert.deepEqual(chain.thresholds, {
+    warnPercent: 50,
+    hardPercent: 60,
+    custom: true,
+    chainDefault: { warnPercent: 50, hardPercent: 55, source: 'config' },
+  })
   const st = JSON.parse(fs.readFileSync(path.join(home, 'storages', 'dsh-torch', 'state.json'), 'utf8'))
   assert.equal(st.chainSettings.a.warnPercent, 50, '要落盘')
 
@@ -760,26 +783,68 @@ test('每条链的阈值：接口存盘 / 读回 / 校验 / 恢复默认；顺�
   await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', reset: true }), reset)
   assert.equal(reset.code, 200)
   data = await getChains()
-  assert.deepEqual(data.chains.find((c) => c.id === 'a').thresholds, { warnPercent: 50, hardPercent: 55, custom: false })
+  assert.deepEqual(data.chains.find((c) => c.id === 'a').thresholds, {
+    warnPercent: 50,
+    hardPercent: 55,
+    custom: false,
+    chainDefault: { warnPercent: 50, hardPercent: 55, source: 'config' },
+  })
 
-  // 1.4.0：设为默认 = 写进 state，并清掉这条链的单独设置（让它立刻跟着新默认走）
+  // 1.4.1：每条链自己的复位点——设为默认存下来并立刻生效，别的链不受影响
   const saveAgain = mkRes()
   await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', warnPercent: 45, hardPercent: 50 }), saveAgain)
   assert.equal(saveAgain.code, 200, saveAgain.body)
   const setDef = mkRes()
   await route.handler(
-    fakeReq('POST', '/api/dsh-torch/thresholds', { scope: 'default', chainId: 'a', warnPercent: 42, hardPercent: 48 }),
+    fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', setDefault: true, warnPercent: 42, hardPercent: 48 }),
     setDef,
   )
   assert.equal(setDef.code, 200, setDef.body)
   data = await getChains()
-  assert.equal(data.defaults.warnPercent, 42, '默认值要读 state')
-  assert.equal(data.defaults.hardPercent, 48)
   assert.deepEqual(
     data.chains.find((c) => c.id === 'a').thresholds,
-    { warnPercent: 42, hardPercent: 48, custom: false },
-    '设为默认顺手清掉这条链的单独设置',
+    {
+      warnPercent: 42,
+      hardPercent: 48,
+      custom: false,
+      chainDefault: { warnPercent: 42, hardPercent: 48, source: 'chain' },
+    },
+    '设为默认：当前值跟着复位点走',
   )
+  assert.deepEqual(
+    data.chains.find((c) => c.id === 'c').thresholds,
+    {
+      warnPercent: 50,
+      hardPercent: 55,
+      custom: false,
+      chainDefault: { warnPercent: 50, hardPercent: 55, source: 'config' },
+    },
+    '别的链不受影响',
+  )
+
+  // 临时改一下，再「回归默认」→ 回到这条链的复位点
+  await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', warnPercent: 40, hardPercent: 46 }), mkRes())
+  data = await getChains()
+  assert.equal(data.chains.find((c) => c.id === 'a').thresholds.custom, true)
+  await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', resetToDefault: true }), mkRes())
+  data = await getChains()
+  assert.deepEqual(data.chains.find((c) => c.id === 'a').thresholds.warnPercent, 42, '回归默认回到链自己的复位点')
+  assert.equal(data.chains.find((c) => c.id === 'a').thresholds.custom, false)
+
+  // 显示方式：每条链各记各的
+  await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', viewMode: 'all' }), mkRes())
+  data = await getChains()
+  assert.equal(data.chains.find((c) => c.id === 'a').viewMode, 'all')
+  assert.equal(data.chains.find((c) => c.id === 'c').viewMode, 'recent3', '默认近三轮')
+
+  // 恢复全局默认：所有链回 50/55（复位点一起清），备注 / 预设 / 显示方式不动
+  const all = mkRes()
+  await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { scope: 'all' }), all)
+  assert.equal(all.code, 200, all.body)
+  data = await getChains()
+  assert.equal(data.chains.find((c) => c.id === 'a').thresholds.warnPercent, 50)
+  assert.equal(data.chains.find((c) => c.id === 'a').thresholds.chainDefault.source, 'config')
+  assert.equal(data.chains.find((c) => c.id === 'a').viewMode, 'all', '显示方式不该被清')
 
   // 1.4.0：会话改名 → 节点带上曾用名（面板显示「（旧名→新名）」）
   const pcDir = path.join(home, 'storages', 'session_projcache', 'sessions')

@@ -98,6 +98,7 @@ window.__ModuleLoader__.load({
       [data-hoff-thr-row]{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
       [data-hoff-thr-label]{flex:none;min-width:36px}
       [data-hoff-seg]{display:flex;gap:4px;flex-wrap:wrap}
+      [data-hoff-rows] [data-hoff-seg]{padding:2px 0 6px}
       [data-hoff-btn][data-on="1"]{border-color:rgba(88,132,255,.55);background:rgba(88,132,255,.16);
         color:#b9c8ff;font-weight:600}
       [data-hoff-titlefrom]{font-size:11px;color:var(--dsw-alias-label-tertiary,#9aa0a6);font-style:italic}
@@ -243,8 +244,9 @@ window.__ModuleLoader__.load({
       const [dialogNode, setDialogNode] = React.useState(null)
       const [openKeys, setOpenKeys] = React.useState(() => new Set())
       const [helpOpen, setHelpOpen] = React.useState(false)
-      // 1.4.0：默认只显示最近三棒（当前会话 + 前两棒），省得一条长链一屏放不下。
-      const [rowsMode, setRowsMode] = React.useState('recent3')
+      // 1.4.1：显不显示全部，每条链各记各的（存 state.chainSettings[链].viewMode）。
+      const [resetAllOpen, setResetAllOpen] = React.useState(false)
+      const [resetBusy, setResetBusy] = React.useState(false)
 
       const load = React.useCallback(async () => {
         try {
@@ -314,6 +316,28 @@ window.__ModuleLoader__.load({
         load()
       }
 
+      const saveViewMode = async (chainId, mode) => {
+        try {
+          await jpost('/thresholds', { chainId, viewMode: mode })
+          load()
+        } catch {
+          /* 存不上就等下一轮轮询把原值读回来 */
+        }
+      }
+
+      const resetAllDefaults = async () => {
+        setResetBusy(true)
+        try {
+          await jpost('/thresholds', { scope: 'all' })
+          setResetAllOpen(false)
+          load()
+        } catch {
+          /* 失败就留着重试 */
+        } finally {
+          setResetBusy(false)
+        }
+      }
+
       const data = snap.data
       const chains = data && Array.isArray(data.chains) ? data.chains : []
       const here = data && data.current ? data.current : null
@@ -330,28 +354,9 @@ window.__ModuleLoader__.load({
           'div',
           { 'data-hoff-top': '' },
           h('div', { 'data-hoff-note': '' }, '在役在最上面；点一行打开那个会话；链名右边能写备注；每条链能单独设交接阈值。'),
-          h(
-            'div',
-            { 'data-hoff-seg': '' },
-            ...[
-              ['current', '只显示当前'],
-              ['recent3', '显示近三轮'],
-              ['all', '显示全部'],
-            ].map(([key, label]) =>
-              h(
-                'button',
-                {
-                  key,
-                  'data-hoff-btn': '',
-                  'data-on': rowsMode === key ? '1' : '0',
-                  onClick: () => setRowsMode(key),
-                },
-                label,
-              ),
-            ),
-          ),
           h('button', { 'data-hoff-btn': '', onClick: load }, snap.loading ? '读取中…' : '刷新'),
           h('button', { 'data-hoff-btn': '', onClick: () => setHelpOpen(true) }, '上下文阈值解释'),
+          h('button', { 'data-hoff-btn': '', onClick: () => setResetAllOpen(true) }, '恢复全局默认'),
         ),
         snap.error
           ? h(
@@ -371,8 +376,8 @@ window.__ModuleLoader__.load({
             )
           : h('div', { 'data-hoff-list': '' }, ordered.map((c) => {
               const allRows = [...c.nodes].reverse() // 新→旧：在役在最上面
-              const rows =
-                rowsMode === 'all' ? allRows : rowsMode === 'current' ? allRows.slice(0, 1) : allRows.slice(0, 3)
+              const mode = ['current', 'recent3', 'all'].includes(c.viewMode) ? c.viewMode : 'recent3'
+              const rows = mode === 'all' ? allRows : mode === 'current' ? allRows.slice(0, 1) : allRows.slice(0, 3)
               const hiddenRows = allRows.length - rows.length
               const collapsed = !c.active && !openKeys.has(c.id)
               const toggle = () => {
@@ -410,6 +415,26 @@ window.__ModuleLoader__.load({
                   : h(
                       'div',
                       { 'data-hoff-rows': '' },
+                      h(
+                        'div',
+                        { 'data-hoff-seg': '' },
+                        ...[
+                          ['current', '只显示当前'],
+                          ['recent3', '显示近三轮'],
+                          ['all', '显示全部'],
+                        ].map(([key, label]) =>
+                          h(
+                            'button',
+                            {
+                              key,
+                              'data-hoff-btn': '',
+                              'data-on': mode === key ? '1' : '0',
+                              onClick: () => saveViewMode(c.id, key),
+                            },
+                            label,
+                          ),
+                        ),
+                      ),
                       rows.map((n, i) =>
                         h(ChainRow, {
                           key: n.sessionId,
@@ -427,7 +452,38 @@ window.__ModuleLoader__.load({
               )
             })),
         h(ArchivedDialog, { node: dialogNode, onClose: () => setDialogNode(null), onUnarchive: unarchiveAndOpen }),
+        h(ResetAllDialog, {
+          open: resetAllOpen,
+          busy: resetBusy,
+          onClose: () => setResetAllOpen(false),
+          onConfirm: resetAllDefaults,
+        }),
         h(ThresholdHelpDialog, { open: helpOpen, onClose: () => setHelpOpen(false), data }),
+      )
+    }
+
+    // 顶部「恢复全局默认」的确认：不可撤销的是所有链的阈值，备注 / 预设 / 显示方式不动。
+    function ResetAllDialog({ open, busy, onClose, onConfirm }) {
+      if (!open) return null
+      return h(
+        'div',
+        { 'data-hoff-backdrop': '', onClick: onClose },
+        h(
+          'div',
+          { 'data-hoff-dialog': '', onClick: (e) => e.stopPropagation() },
+          h('div', { 'data-hoff-dialog-title': '' }, '恢复全局默认'),
+          h(
+            'div',
+            { 'data-hoff-dialog-body': '' },
+            '是否将所有会话链恢复为默认值（“50% 收尾，55% 硬线”）？备注、接班预设和显示方式不会动。',
+          ),
+          h(
+            'div',
+            { 'data-hoff-dialog-actions': '' },
+            h('button', { 'data-hoff-btn': '', onClick: onClose }, '取消'),
+            h('button', { 'data-hoff-btn': '', disabled: busy, onClick: onConfirm }, busy ? '恢复中…' : '恢复'),
+          ),
+        ),
       )
     }
 
@@ -568,7 +624,7 @@ window.__ModuleLoader__.load({
         try {
           await onSave?.(chain.id, vals)
           setEditing(false)
-          if (vals.scope === 'default') setMsg('已设为默认')
+          if (vals.setDefault === true) setMsg('已设为默认')
         } catch (err) {
           setMsg(String(err?.message ?? err))
         } finally {
@@ -608,13 +664,25 @@ window.__ModuleLoader__.load({
             'div',
             { 'data-hoff-thr-head': '' },
             h('span', { 'data-hoff-thr-title': '' }, '交接阈值'),
+            compact
+              ? h(
+                  'span',
+                  {
+                    'data-hoff-meta': '',
+                    title: `DSH 自动压缩：${compact.tokens.toLocaleString()} tokens · 窗口 ${compact.window.toLocaleString()} · ${compact.basis}`,
+                  },
+                  `DSH当前会话压缩阈值 ${compact.ratio}%`,
+                )
+              : null,
             h(
               'button',
               {
                 'data-hoff-btn': '',
                 disabled: busy || !th.custom,
-                title: '把这条链恢复成全局默认',
-                onClick: () => run({ reset: true }),
+                title: th.chainDefault
+                  ? `回到这条链的复位点 ${th.chainDefault.warnPercent}% / ${th.chainDefault.hardPercent}%`
+                  : '回到出厂的 50% / 55%',
+                onClick: () => run({ resetToDefault: true }),
               },
               '回归默认',
             ),
@@ -623,8 +691,8 @@ window.__ModuleLoader__.load({
               {
                 'data-hoff-btn': '',
                 disabled: busy || !valid,
-                title: '把这里的收尾 / 硬线设为所有链的默认',
-                onClick: () => run({ scope: 'default', warnPercent: warnNum, hardPercent: hardNum }),
+                title: '把当前值存成这条链的复位点（别的链不受影响）',
+                onClick: () => run({ setDefault: true, warnPercent: warnNum, hardPercent: hardNum }),
               },
               '设为默认',
             ),
@@ -658,16 +726,6 @@ window.__ModuleLoader__.load({
                     onClick: () => run({ warnPercent: warnNum, hardPercent: hardNum }),
                   },
                   busy ? '保存中…' : '保存',
-                )
-              : null,
-            compact
-              ? h(
-                  'span',
-                  {
-                    'data-hoff-meta': '',
-                    title: `DSH 自动压缩：${compact.tokens.toLocaleString()} tokens · 窗口 ${compact.window.toLocaleString()} · ${compact.basis}`,
-                  },
-                  `DSH当前会话压缩阈值 ${compact.ratio}%`,
                 )
               : null,
             overCompact

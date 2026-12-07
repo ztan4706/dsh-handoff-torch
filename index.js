@@ -646,6 +646,7 @@ export function apply(ctx, config = {}) {
       c.note = noteOf(c.id)
       c.thresholds = chainThresholds(c.id)
       c.preset = chainPreset(c.id)
+      c.viewMode = chainViewMode(c.id)
       c.compact = compactLineFor(windowOf(c.head) || windowOf(c.nodes[0]?.sessionId))
     }
     const pos = positionInChain(built, String(sessionId || ''))
@@ -769,10 +770,33 @@ export function apply(ctx, config = {}) {
     const warnPercent = Number(s?.warnPercent)
     const hardPercent = Number(s?.hardPercent)
     if (Number.isFinite(warnPercent) && Number.isFinite(hardPercent)) {
-      return { warnPercent, hardPercent, custom: true }
+      return {
+        warnPercent,
+        hardPercent,
+        custom: true,
+        chainDefault: chainDefaultOf(s) || { ...defaultsNow(), source: 'config' },
+      }
     }
     const d = defaultsNow()
-    return { warnPercent: d.warnPercent, hardPercent: d.hardPercent, custom: false }
+    const own = chainDefaultOf(s)
+    if (own) return { warnPercent: own.warnPercent, hardPercent: own.hardPercent, custom: false, chainDefault: own }
+    return { warnPercent: d.warnPercent, hardPercent: d.hardPercent, custom: false, chainDefault: { ...d, source: 'config' } }
+  }
+
+  /** 这条链自己的复位点（「设为默认」存的）；没有就返回空，回落全局。 */
+  function chainDefaultOf(s) {
+    const w = Number(s?.defaults?.warnPercent)
+    const h = Number(s?.defaults?.hardPercent)
+    if (Number.isFinite(w) && Number.isFinite(h) && w >= 1 && h > w && h <= 99) {
+      return { warnPercent: w, hardPercent: h, source: 'chain' }
+    }
+    return null
+  }
+
+  const VIEW_MODES = new Set(['current', 'recent3', 'all'])
+  function chainViewMode(chainId) {
+    const mode = String(state.chainSettings?.[String(chainId || '')]?.viewMode || '')
+    return VIEW_MODES.has(mode) ? mode : 'recent3'
   }
 
   /** 这条链交接时要把下一棒钉在哪个预设（空 = 沿用源会话）。 */
@@ -1777,43 +1801,47 @@ export function apply(ctx, config = {}) {
         event({ kind: 'note', chainId, chars: text.length })
         return sendJson(res, 200, { ok: true, chainId, note: text })
       }
-      // 每条链的设置：{ chainId, warnPercent, hardPercent, preset }。
-      //   · `reset: true` 或两个阈值都不给 = 整条链恢复默认（阈值 + 预设一起清）。
-      //   · 只给 `preset` = 只改预设（`''` = 回到「继承源会话」），阈值不动。
+      // 每条链的设置：{ chainId, warnPercent, hardPercent, preset, viewMode }。
+      //   · 两个阈值给了 = 当前生效值（「保存」）。
+      //   · `setDefault: true` = 把这两个值存成这条链自己的复位点（「设为默认」）。
+      //   · `resetToDefault: true` = 丢掉当前值，回到这条链的复位点；没有复位点就回出厂值。
+      //   · `viewMode` = current / recent3 / all，每条链各记各的（「显示近三轮」是默认）。
+      //   · `scope: 'all'` = 所有链恢复出厂（顶部「恢复全局默认」）；备注 / 预设 / 显示方式不动。
       if (method === 'POST' && p === '/thresholds') {
         const body = await readBody(req)
-        // 1.4.0：把面板上的值设为「全局默认」。带 chainId 时顺手清掉这条链的单独设置，
-        // 让它立刻跟着新默认走——否则用户点完「设为默认」，当前这条链看着没变化。
-        if (body.scope === 'default') {
-          const warnPercent = Math.round(Number(body.warnPercent) * 10) / 10
-          const hardPercent = Math.round(Number(body.hardPercent) * 10) / 10
-          if (!Number.isFinite(warnPercent) || !Number.isFinite(hardPercent)) {
-            return sendJson(res, 400, { ok: false, error: '阈值要是数字' })
+        // 1.4.1：顶部「恢复全局默认」——所有链回到出厂值（50/55），一条都不留。
+        if (body.scope === 'all') {
+          for (const [id, s] of Object.entries(state.chainSettings || {})) {
+            if (!s || typeof s !== 'object') continue
+            delete s.warnPercent
+            delete s.hardPercent
+            delete s.defaults
+            if (!s.preset && !s.viewMode) delete state.chainSettings[id]
           }
-          if (warnPercent < 1 || warnPercent > 98 || hardPercent > 99) {
-            return sendJson(res, 400, { ok: false, error: '阈值要在 1~99 之间' })
-          }
-          if (hardPercent <= warnPercent) {
-            return sendJson(res, 400, { ok: false, error: '硬线要大于动笔线' })
-          }
-          state.globalDefaults = { warnPercent, hardPercent, updatedAt: iso() }
-          const chainId = String(body.chainId || '').trim()
-          if (chainId) delete state.chainSettings[chainId]
+          delete state.globalDefaults
           persist()
-          event({ kind: 'defaults-set', warnPercent, hardPercent })
+          event({ kind: 'defaults-reset-all' })
           return sendJson(res, 200, { ok: true, defaults: defaultsNow() })
         }
         const chainId = String(body.chainId || '').trim()
         if (!chainId) return sendJson(res, 400, { ok: false, error: 'chainId 不能为空' })
         const hasPreset = body.preset !== undefined
         const hasNumbers = body.warnPercent != null && body.hardPercent != null
-        if (body.reset === true || (!hasPreset && !hasNumbers)) {
-          delete state.chainSettings[chainId]
-          persist()
-          event({ kind: 'thresholds-reset', chainId })
-          return sendJson(res, 200, { ok: true, chainId, thresholds: chainThresholds(chainId), preset: chainPreset(chainId) })
+        const hasViewMode = body.viewMode !== undefined
+        if (body.setDefault === true && !hasNumbers) {
+          return sendJson(res, 400, { ok: false, error: '设为默认要带 warnPercent / hardPercent' })
+        }
+        if (!hasPreset && !hasNumbers && !hasViewMode && body.setDefault !== true && body.resetToDefault !== true && body.reset !== true) {
+          return sendJson(res, 400, { ok: false, error: '没有要改的字段' })
         }
         const next = { ...(state.chainSettings[chainId] || {}) }
+        if (hasViewMode) {
+          const mode = String(body.viewMode || '')
+          if (!VIEW_MODES.has(mode)) {
+            return sendJson(res, 400, { ok: false, error: 'viewMode 只能是 current / recent3 / all' })
+          }
+          next.viewMode = mode
+        }
         if (hasNumbers) {
           const warnPercent = Math.round(Number(body.warnPercent) * 10) / 10
           const hardPercent = Math.round(Number(body.hardPercent) * 10) / 10
@@ -1826,8 +1854,20 @@ export function apply(ctx, config = {}) {
           if (hardPercent <= warnPercent) {
             return sendJson(res, 400, { ok: false, error: '硬线要大于动笔线' })
           }
-          next.warnPercent = warnPercent
-          next.hardPercent = hardPercent
+          if (body.setDefault === true) {
+            // 复位点存下来；当前值清掉 = 立刻回到这个新复位点（custom 变 false）。
+            next.defaults = { warnPercent, hardPercent }
+            delete next.warnPercent
+            delete next.hardPercent
+          } else {
+            next.warnPercent = warnPercent
+            next.hardPercent = hardPercent
+          }
+        }
+        // 「回归默认」：只丢当前值，复位点 / 预设 / 显示方式都留着。
+        if (body.resetToDefault === true || body.reset === true) {
+          delete next.warnPercent
+          delete next.hardPercent
         }
         if (hasPreset) {
           const wanted = String(body.preset || '').trim()
@@ -1837,8 +1877,14 @@ export function apply(ctx, config = {}) {
         next.updatedAt = iso()
         state.chainSettings[chainId] = next
         persist()
-        event({ kind: 'chain-settings', chainId, preset: chainPreset(chainId) })
-        return sendJson(res, 200, { ok: true, chainId, thresholds: chainThresholds(chainId), preset: chainPreset(chainId) })
+        event({ kind: 'chain-settings', chainId, preset: chainPreset(chainId), viewMode: chainViewMode(chainId) })
+        return sendJson(res, 200, {
+          ok: true,
+          chainId,
+          thresholds: chainThresholds(chainId),
+          preset: chainPreset(chainId),
+          viewMode: chainViewMode(chainId),
+        })
       }
       return sendJson(res, 404, { ok: false, error: 'no such route: ' + p })
     } catch (err) {
