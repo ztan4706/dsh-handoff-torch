@@ -89,7 +89,9 @@ export const name = 'dsh-handoff-torch'
 // 只在 apply 里 `ctx.get('webServer')` 拿了一次，拿到的是 undefined，
 // 于是 /api/dsh-torch/chains 一路 404（真机复现）。
 // 放进 inject 后，cordis 会等服务就位再激活本插件；没有 web 的 profile 里本插件保持不激活。
-export const inject = ['tools', 'schedule', 'sessions', 'webServer']
+// 1.5.4：webServer 不再是硬依赖。没有 web 的 profile（如 headless）也能交接，
+// 只是没有链路面板；面板挂载本来就是「等它出现再挂」的退避逻辑。
+export const inject = ['tools', 'schedule', 'sessions']
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STORE_DIR = path.join(DSH_HOME, 'storages', 'dsh-torch')
@@ -199,6 +201,18 @@ export function apply(ctx, config = {}) {
     handoffRetentionDays: Number(config.handoffRetentionDays) > 0 ? Number(config.handoffRetentionDays) : 0,
   }
 
+  // 1.5.4：enabled:false 就是「整个插件不在」——不注册工具、不挂面板、不碰 dsh-peer。
+  // 以前只在 turn-stopping 里判一下，结果「关掉的插件」还开着 HTTP 面和模型工具，
+  // 还顺手把 peer 的交接关了，机器上反而没人接棒。
+  if (!cfg.enabled) {
+    try {
+      console.log('[dsh-torch] 配置 enabled:false：不注册工具 / 面板 / peer 联动')
+    } catch {
+      /* ignore */
+    }
+    return
+  }
+
   const log = (...a) => {
     try {
       ;(ctx.logger?.info ?? console.log)('[dsh-torch]', ...a)
@@ -287,6 +301,12 @@ export function apply(ctx, config = {}) {
     try {
       fs.mkdirSync(STORE_DIR, { recursive: true })
       fs.appendFileSync(EVENTS_FILE, JSON.stringify(rec) + '\n', { encoding: 'utf8', mode: 0o600 })
+      // 1.5.4：轮转不能只在启动时做——常驻几周的进程里 append 会把上限撑穿。
+      try {
+        if (fs.statSync(EVENTS_FILE).size > 2 * 1024 * 1024) rotateEvents()
+      } catch {
+        /* 统计失败不影响写事件 */
+      }
     } catch (err) {
       warn('事件写不进去：' + err.message)
     }
@@ -322,6 +342,26 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /**
+   * 1.5.4：handoff_wait 读文档前先确认它在「我们自己会写的位置」。
+   * `docPath` 来自 state.json，拷来的/改过的 state 不该能让模型工具读任意本地文件。
+   */
+  function docRoots() {
+    const roots = [path.join(STORE_DIR, 'handoffs')]
+    if (cfg.handoffDir) roots.push(cfg.handoffDir)
+    for (const rule of cfg.workspaceRules || []) if (rule?.handoffDir) roots.push(rule.handoffDir)
+    return roots.filter(Boolean).map((p) => path.resolve(String(p)))
+  }
+
+  function safeDocPath(raw) {
+    const abs = path.resolve(String(raw || ''))
+    if (!abs.endsWith('.md')) return ''
+    const inside = docRoots().some((root) => abs === root || abs.startsWith(root + path.sep))
+    // 路人房间的文档落 `<cwd>/.dsh/handoff/`：形状对就认，别把正常工作流也拦了。
+    const shape = /[\\/]\.dsh[\\/]handoff[\\/]/.test(abs)
+    return inside || shape ? abs : ''
+  }
+
   // 1.5.2：启动时做一次数据收缩（events 只留最近 N 行；文档清理默认关闭）。
   rotateEvents()
   pruneHandoffs()
@@ -334,6 +374,8 @@ export function apply(ctx, config = {}) {
   const PEER_SETTINGS = path.join(DSH_HOME, 'storages', 'dsh-peer', 'settings.json')
   const coupling = { peerPresent: false, peerHandoff: null, file: PEER_SETTINGS, error: null }
   let couplingTouched = false
+  // 1.5.4：记住我们改之前 peer 自己的值，卸载时还原它，而不是一律写 auto。
+  let peerPrevHandoff
 
   function peerToolPresent() {
     try {
@@ -344,9 +386,26 @@ export function apply(ctx, config = {}) {
   }
 
   function writePeerHandoff(value) {
-    let cur = readJson(PEER_SETTINGS, {}) || {}
+    // 解析失败就别动它：这份文件里有 peer 的 peers 列表和 token，
+    // 以前当成空对象覆盖会把他们整份抹掉。
+    let read
+    try {
+      read = { ok: true, value: JSON.parse(fs.readFileSync(PEER_SETTINGS, 'utf8')) }
+    } catch (err) {
+      if (err?.code === 'ENOENT') read = { ok: true, value: {} }
+      else read = { ok: false, value: null, error: err }
+    }
+    if (!read.ok) {
+      coupling.error = 'dsh-peer/settings.json 解析失败，没敢改它'
+      warn(coupling.error + '：' + (read.error?.message || read.error))
+      return false
+    }
+    let cur = read.value || {}
     if (typeof cur !== 'object' || Array.isArray(cur)) cur = {}
     if (cur.handoff === value) return false
+    if (value === 'off' && peerPrevHandoff === undefined) {
+      peerPrevHandoff = String(cur.handoff ?? 'auto')
+    }
     cur.handoff = value
     fs.mkdirSync(path.dirname(PEER_SETTINGS), { recursive: true })
     // peer 的 settings.json 里有它的 token：按 600 写，别让同机别人读到。
@@ -373,6 +432,18 @@ export function apply(ctx, config = {}) {
       warn('关 peer 的交接失败：' + coupling.error)
     }
     return true
+  }
+
+  /** 卸载时把 peer 的 handoff 还原；期间被人改过就不抢。 */
+  function restorePeerHandoff() {
+    try {
+      const cur = JSON.parse(fs.readFileSync(PEER_SETTINGS, 'utf8'))
+      if (String(cur?.handoff || '') !== 'off') return
+    } catch {
+      return
+    }
+    writePeerHandoff(peerPrevHandoff || 'auto')
+    coupling.peerHandoff = peerPrevHandoff || 'auto'
   }
 
   // 加载顺序会骗人：peer 插件可能比本插件晚挂上，
@@ -989,6 +1060,10 @@ export function apply(ctx, config = {}) {
           await new Promise((done) => setTimeout(done, 400))
           continue
         }
+        // 1.5.4：不是 pending 也不一定是成功（如 target-archived）；记一笔，别当没事。
+        if (r && r.code && r.code !== 'ok') {
+          event({ kind: 'deliver-failed', sessionId, code: String(r.code) })
+        }
         break
       }
     } finally {
@@ -1055,7 +1130,9 @@ export function apply(ctx, config = {}) {
   }
 
   async function runHandoff(agent, pressure, pct, reason, summary = '', opts = {}) {
-    const dryRun = opts.dryRun === true ? true : opts.dryRun === false ? false : cfg.dryRun
+    // 1.5.4：配置只能加严，不能被调用方放松。profile 写 dryRun:true 的安装，
+    // 模型不带参数调 handoff_now 也不该真起会话。
+    const dryRun = cfg.dryRun || opts.dryRun === true
     const sessionId = String(agent?.session?.id || '')
     const title = titleOf(agent)
     const preset = presetOf(agent)
@@ -1104,7 +1181,8 @@ export function apply(ctx, config = {}) {
 
     try {
       fs.mkdirSync(dir, { recursive: true })
-      fs.writeFileSync(docPath, doc, 'utf8')
+      // 1.5.4：文档里有上一轮原文，可能夹着密钥；按 600 写。
+      fs.writeFileSync(docPath, doc, { encoding: 'utf8', mode: 0o600 })
     } catch (err) {
       warn('交接文档写不出来：' + err.message)
     }
@@ -1222,14 +1300,19 @@ export function apply(ctx, config = {}) {
         timing: { kind: 'at', at: FAR_FUTURE },
         target: { kind: 'new_once', create },
       })
+      let runResult = null
       for (let i = 0; i < 30; i += 1) {
         const r = await ctx.schedule.run({ id: task.id })
+        runResult = r
         if (r && r.code === 'schedule_execution_pending') {
           await new Promise((done) => setTimeout(done, 400))
           continue
         }
         break
       }
+      // 1.5.4：优先用 run 返回的 sessionId；拿不到再退回「列表差集」。
+      const fromRun = String(runResult?.sessionId || runResult?.data?.sessionId || '')
+      if (!newId && /^session-/.test(fromRun)) newId = fromRun
       for (let i = 0; i < 40 && !newId; i += 1) {
         const fresh = (sessions()?.list?.() || []).filter((s) => !before.has(String(s.id)) && String(s.id) !== sessionId)
         if (fresh.length) newId = String(fresh[fresh.length - 1].id)
@@ -1417,6 +1500,30 @@ export function apply(ctx, config = {}) {
       const out = await runHandoff(agent, pressure, pct, `到线 ${pct}%（硬线 ${thresholds.hardPercent}%）`, '', {
         thresholds,
       })
+      if (!out.ok) {
+        // 1.5.4：起棒失败不能留「已交接」——否则下一轮直接 return，会话一路跑到压缩线。
+        if (!cfg.dryRun) {
+          delete row.handedAt
+          delete state.lastHandoffAt
+        }
+        event({ kind: 'handoff-failed', level: 'hard', sessionId, pct })
+        persist()
+        try {
+          await deliver(
+            nudgeText(
+              'hard',
+              pct,
+              thresholds,
+              Number(pressure?.contextWindow || 0),
+              '（自动交接失败，下一轮会重试；也可以手动处理）',
+            ),
+            sessionId,
+          )
+        } catch {
+          /* 提醒投不进去就算了，状态已经撤销 */
+        }
+        return
+      }
       row.handoff = {
         at: iso(),
         docPath: out.docPath,
@@ -1453,7 +1560,8 @@ export function apply(ctx, config = {}) {
 
   // 每个工具「我们到底要对面提供什么」——只在撞名时才用得上。
   const TOOL_SPECS = {
-    handoff_status: {},
+    // 1.5.4：给个最小契约，别让同名但语义不同的工具被判成「兼容」而悄悄顶掉自检入口。
+    handoff_status: { require: { limit: 'number' } },
     session_rename: { require: { title: 'string' } },
     session_archive: { require: { sessionId: 'string' }, accept: { stopActivity: 'boolean' } },
   }
@@ -1777,6 +1885,9 @@ export function apply(ctx, config = {}) {
       const src = handoffSourceOf(me)
       const target = String(args.sessionId || src?.sessionId || '').trim()
       if (!target) return { ok: false, settled: false, error: '不知道等谁：传 sessionId（旧会话 id）' }
+      if (!state.sessions[target] && !pendingOf(target)) {
+        return { ok: false, settled: false, error: `不认识的会话 id：${target}` }
+      }
       const seconds = Math.min(600, Math.max(3, Number(args.timeoutSeconds) || 120))
       const started = Date.now()
       while (!sessionSettled(target) && Date.now() - started < seconds * 1000) {
@@ -1785,7 +1896,7 @@ export function apply(ctx, config = {}) {
       const waitedMs = Date.now() - started
       const settled = sessionSettled(target)
       const archived = archivedSessionIds().has(target)
-      const docPath = String(src?.docPath || pendingOf(target)?.docPath || '')
+      const docPath = safeDocPath(String(src?.docPath || pendingOf(target)?.docPath || ''))
       let doc = ''
       if (args.includeDoc !== false && docPath) {
         try {
@@ -1977,7 +2088,8 @@ export function apply(ctx, config = {}) {
 
   function webServerService() {
     try {
-      return ctx.webServer ?? ctx.get?.('webServer') ?? null
+      // 1.5.4：webServer 不再 inject，只能通过 ctx.get 取；ctx.webServer 在没注入时会抛。
+      return ctx.get?.('webServer') ?? null
     } catch (err) {
       panel.error = 'ctx.get(webServer) 抛错：' + (err?.message || err)
       return null
@@ -2045,8 +2157,7 @@ export function apply(ctx, config = {}) {
       clearCoupleTimers()
       if (!couplingTouched) return
       try {
-        writePeerHandoff('auto')
-        coupling.peerHandoff = 'auto'
+        restorePeerHandoff()
       } catch (err) {
         warn('还原 peer 的 handoff 失败：' + err.message)
       }

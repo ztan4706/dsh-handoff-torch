@@ -172,6 +172,31 @@ test('package.json 没有 BOM：宿主按 JSON 解析，BOM 会让插件装不�
   JSON.parse(buf.toString('utf8'))
 })
 
+test('enabled:false：整个插件不注册任何东西（工具 / 面板 / peer 都不碰）', async () => {
+  const { calls } = await load({ enabled: false })
+  assert.equal(calls.registered.length, 0, '关掉就不该注册工具')
+  assert.equal(calls.schedule.length, 0)
+})
+
+test('dryRun 只能加严：配置 dryRun:true 时，handoff_now 不带参数也不起会话', async () => {
+  const { calls } = await load({ dryRun: true }, { pressure: 650_000 })
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  const out = await def.execute({ force: true }, { agent: fakeAgent('session-dry') })
+  assert.equal(out.dryRun, true, '配置写死的 dryRun 不能被调用方放松')
+  const created = calls.schedule.filter((c) => c.op === 'create' && c.req?.target?.kind === 'new_once')
+  assert.equal(created.length, 0, 'dryRun 下不该起会话')
+})
+
+test('硬线起棒失败：不留「已交接」，下一轮还能重试', async () => {
+  const fake = await load({ dryRun: false, autoStart: true }, { pressure: 650_000 })
+  fake.ctx.schedule.create = async () => {
+    throw new Error('boom')
+  }
+  await fake.handlers['agent/turn-stopping']({ agent: fakeAgent('session-fail') })
+  const st = JSON.parse(fs.readFileSync(path.join(fake.home, 'storages', 'dsh-torch', 'state.json'), 'utf8'))
+  assert.equal(st.sessions['session-fail']?.handedAt, undefined, '失败不能留下 handedAt')
+})
+
 test('数据收缩：handoffRetentionDays 到期清掉默认 handoffs 目录里的旧文档', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-torch-retention-'))
   const dir = path.join(home, 'storages', 'dsh-torch', 'handoffs')
@@ -283,9 +308,9 @@ test('插件必须 inject sessions——漏了会在起接班时抛 cannot get p
   assert.ok(Array.isArray(mod.inject), '要有 inject')
   assert.ok(mod.inject.includes('sessions'), 'inject 里要有 sessions')
   assert.ok(mod.inject.includes('schedule'), 'inject 里要有 schedule')
-  // 0.3.1：链路面板接口挂在 webServer 上。只在 apply 里 ctx.get 抓一次会拿到 undefined，
-  // 接口就一路 404（12-02 实测），所以必须进 inject。
-  assert.ok(mod.inject.includes('webServer'), 'inject 里要有 webServer')
+  // 1.5.4：webServer 不再是硬依赖——headless profile 也要能交接；
+  // 面板靠 ctx.get + 退避挂载，挂不上只丢面板。
+  assert.ok(!mod.inject.includes('webServer'), 'webServer 不该是硬依赖')
 })
 
 test('same session 62% 只交接一次（幂等）', async () => {

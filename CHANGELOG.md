@@ -1,5 +1,25 @@
 # 变更日志
 
+## 1.5.4 — 2026-12-07
+
+**独立审计后的高危修复。** 这一轮只修「会让人赔钱 / 让机器没人交接」的路径。
+
+- **`enabled:false` 现在等于「整个插件不在」**：不注册工具、不挂 `/api/dsh-torch`、不碰 dsh-peer。
+  以前只在 turn-stopping 里判一下，关掉 torch 反而把 peer 的交接也关了，机器上没人接棒。
+- **`dryRun` 只能加严**：profile 写 `dryRun: true` 时，模型不带参数调 `handoff_now` 也不会真起会话。
+- **硬线起棒失败不再留「已交接」**：`schedule.create` 抛错时撤销 `handedAt`、记 `handoff-failed`、
+  投一条提醒，下一轮还能重试；以前这个会话会被永久跳过、一路跑到压缩线。
+- **写 dsh-peer 的 settings 变安全**：解析失败就不改（以前当空对象覆盖，会把 peers 列表和 token 抹掉）；
+  记住改之前的值，卸载时还原原值而不是一律写 `auto`；期间被人改过就不抢。
+- **`webServer` 不再是硬依赖**：headless profile 也能交接，面板挂不上只丢面板。
+- **`handoff_wait` 的 `docPath` 白名单**：只读 `storages/dsh-torch/handoffs`、配置的 `handoffDir`、
+  或 `<cwd>/.dsh/handoff/` 下的 `.md`；不认识的 `sessionId` 直接报错，不再空转到超时。
+- **交接文档按 0600 写**（里面有上一轮原文，可能夹着密钥）；`events.jsonl` 的轮转改成每次写入都查大小。
+- **起棒认领**优先用 `schedule.run` 返回的 `sessionId`，拿不到才退回「列表差集」。
+- `handoff_status` 注册闸门加最小契约，同名不同语义的工具不会再被悄悄判成兼容。
+- `deliver` 遇到非 `ok` 的结果记 `deliver-failed` 事件，不再当成功。
+- 冒烟 43 → 46（新增：`enabled:false` 不注册、`dryRun` 不可放松、硬线失败撤销 `handedAt`）。
+
 ## 1.5.3 — 2026-12-07
 
 **文档收尾：给第三方两条最短路径。**

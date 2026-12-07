@@ -75,7 +75,7 @@ successor session automatically at the hard line. Thresholds are percentages of 
 ```yaml
 - id: dsh-torch
   config:
-    enabled: true
+    enabled: true       # false = 整个插件不加载（工具 / 面板 / peer 联动都没有）
     budget: 500000      # 只在读不到 contextWindow 时当兜底分母
     warnPercent: 50
     hardPercent: 55
