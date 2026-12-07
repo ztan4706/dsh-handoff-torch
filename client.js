@@ -480,8 +480,8 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { 'data-hoff-dialog-actions': '' },
-            h('button', { 'data-hoff-btn': '', onClick: onClose }, '取消'),
-            h('button', { 'data-hoff-btn': '', disabled: busy, onClick: onConfirm }, busy ? '恢复中…' : '恢复'),
+            h('button', { 'data-hoff-btn': '', onClick: onClose }, '否'),
+            h('button', { 'data-hoff-btn': '', disabled: busy, onClick: onConfirm }, '是'),
           ),
         ),
       )
