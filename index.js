@@ -193,6 +193,10 @@ export function apply(ctx, config = {}) {
     // 就说明这台机器上已经有人在做交接了——`handoff_now` 要 `force: true` 才肯再来一棒。
     manualHandoffDirs: Array.isArray(config.manualHandoffDirs) ? config.manualHandoffDirs : [],
     collisionWindowMinutes: Number(config.collisionWindowMinutes) > 0 ? Number(config.collisionWindowMinutes) : 15,
+    // 1.5.2：数据生命周期。events 只留最近 N 行（默认 2000）；
+    // 交接文档保留天数默认 0 = 不清（只清默认 handoffs 目录，自定义目录不动）。
+    eventsMaxLines: Number(config.eventsMaxLines) > 0 ? Number(config.eventsMaxLines) : 2000,
+    handoffRetentionDays: Number(config.handoffRetentionDays) > 0 ? Number(config.handoffRetentionDays) : 0,
   }
 
   const log = (...a) => {
@@ -244,8 +248,12 @@ export function apply(ctx, config = {}) {
    * mode 0o600：状态里有会话标题、链路和阈值，POSIX 上不该给同机别人读。
    */
   function writeJsonAtomic(file, value) {
+    writeTextAtomic(file, JSON.stringify(value, null, 2) + '\n')
+  }
+
+  function writeTextAtomic(file, text) {
     const tmp = `${file}.tmp-${process.pid}`
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 })
     fs.renameSync(tmp, file)
   }
 
@@ -284,6 +292,39 @@ export function apply(ctx, config = {}) {
     }
     return rec
   }
+
+  /** 1.5.2：events.jsonl 只留最近 N 行；超过 2MB 才动手，平时不碰。 */
+  function rotateEvents() {
+    try {
+      if (!fs.existsSync(EVENTS_FILE)) return
+      if (fs.statSync(EVENTS_FILE).size < 2 * 1024 * 1024) return
+      const lines = fs.readFileSync(EVENTS_FILE, 'utf8').split('\n').filter(Boolean)
+      if (lines.length <= cfg.eventsMaxLines) return
+      writeTextAtomic(EVENTS_FILE, lines.slice(-cfg.eventsMaxLines).join('\n') + '\n')
+    } catch (err) {
+      warn('events 轮转失败：' + err.message)
+    }
+  }
+
+  /** 1.5.2：可选清理默认 handoffs 目录里的旧文档（默认关闭）。 */
+  function pruneHandoffs() {
+    if (!(cfg.handoffRetentionDays > 0)) return
+    const dir = path.join(STORE_DIR, 'handoffs')
+    try {
+      const cutoff = Date.now() - cfg.handoffRetentionDays * 86400_000
+      for (const name of fs.readdirSync(dir)) {
+        if (!name.endsWith('.md')) continue
+        const p = path.join(dir, name)
+        if (fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p)
+      }
+    } catch {
+      /* 目录不存在 / 没权限：清不了就算了 */
+    }
+  }
+
+  // 1.5.2：启动时做一次数据收缩（events 只留最近 N 行；文档清理默认关闭）。
+  rotateEvents()
+  pruneHandoffs()
 
   // ---------------------------------------------------------------- 与 dsh-peer 的耦合
   // peer 自己也有一整套「到线换棒 + 改钉」，两套同开会各起一个接班、各写一份文档
@@ -700,6 +741,7 @@ export function apply(ctx, config = {}) {
         denominator: 'window',
         window: Number(firstWindow(built.chains)) || 1048576,
       },
+      autoStart: cfg.autoStart,
       compact: compactLineFor(windowOf(String(sessionId || '')) || firstWindow(built.chains)),
     }
   }

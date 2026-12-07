@@ -172,6 +172,24 @@ test('package.json 没有 BOM：宿主按 JSON 解析，BOM 会让插件装不�
   JSON.parse(buf.toString('utf8'))
 })
 
+test('数据收缩：handoffRetentionDays 到期清掉默认 handoffs 目录里的旧文档', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-torch-retention-'))
+  const dir = path.join(home, 'storages', 'dsh-torch', 'handoffs')
+  fs.mkdirSync(dir, { recursive: true })
+  const oldFile = path.join(dir, '交接-old.md')
+  const freshFile = path.join(dir, '交接-fresh.md')
+  fs.writeFileSync(oldFile, 'old', 'utf8')
+  fs.writeFileSync(freshFile, 'fresh', 'utf8')
+  const old = new Date(Date.now() - 3 * 86400_000)
+  fs.utimesSync(oldFile, old, old)
+  process.env.DSH_HOME = home
+  seq += 1
+  const mod = await import('../index.js?smoke=' + seq)
+  mod.apply(fakeContext({ pressure: 1000 }).ctx, { dryRun: true, handoffRetentionDays: 1 })
+  assert.equal(fs.existsSync(oldFile), false, '超过 1 天的文档该被清掉')
+  assert.equal(fs.existsSync(freshFile), true, '新文档不能动')
+})
+
 test('工具必须带 output{schema,render}——DSH 0.2.2-rc.5 缺了直接拒绝加载', async () => {
   const { calls } = await load({ dryRun: true }, { pressure: 141_397 })
   for (const name of [
@@ -789,6 +807,7 @@ test('每条链的阈值：接口存盘 / 读回 / 校验 / 恢复默认；顺�
   assert.equal(chain.compact.tokens, 727040)
   assert.equal(chain.compact.ratio, 69.3)
   assert.equal(data.defaults.budget, 500000)
+  assert.equal(data.autoStart, false, '这个用例直接 apply，没写 autoStart，回包该是 false')
 
   const save = mkRes()
   await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', warnPercent: 50, hardPercent: 60 }), save)

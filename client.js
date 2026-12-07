@@ -354,6 +354,16 @@ window.__ModuleLoader__.load({
           'div',
           { 'data-hoff-top': '' },
           h('div', { 'data-hoff-note': '' }, '在役在最上面；点一行打开那个会话；链名右边能写备注；每条链能单独设交接阈值。'),
+          data?.autoStart
+            ? h(
+                'span',
+                {
+                  'data-hoff-badge': '',
+                  title: '到硬线会自动写文档并起下一棒（会新建会话、会花钱）；配置 autoStart: false 可关',
+                },
+                '自动接班已开',
+              )
+            : null,
           h('button', { 'data-hoff-btn': '', onClick: load }, snap.loading ? '读取中…' : '刷新'),
           h('button', { 'data-hoff-btn': '', onClick: () => setHelpOpen(true) }, '上下文阈值解释'),
           h('button', { 'data-hoff-btn': '', onClick: () => setResetAllOpen(true) }, '恢复全局默认'),
