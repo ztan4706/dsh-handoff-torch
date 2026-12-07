@@ -7,6 +7,18 @@
 
 ---
 
+## Install (English)
+
+1. Download `dsh-handoff-torch-<version>.tgz` from [Releases](https://github.com/ztan4706/dsh-handoff-torch/releases).
+2. Install it as a local package from **Settings → Plugins**, or run
+   `dsh plugin --profile <profile> add <absolute path to the tgz>`.
+3. Restart DSH (plugin modules are cached by URL).
+4. Verify: `handoff_status()` reports `panel.mounted: true`, the **Handoff chain** tab appears in a conversation,
+   and the composer shows `handoff xx%`.
+
+Default behavior is **nudge only** (`autoStart: false`); set `autoStart: true` if you want it to start the
+successor session automatically at the hard line. Thresholds are percentages of the provider-reported context window.
+
 ## 它做什么
 
 | 触发 | 动作 |
@@ -154,6 +166,14 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 - `handoffDir` 下的交接文档（默认 `storages/dsh-torch/handoffs`）
 
 没有网络请求，没有遥测；除了 DSH 自己，不往别处写。
+
+## 安全与数据
+
+- **不联网、不开子进程**；HTTP 只有同源的 `/api/dsh-torch/*`，需要 DSH 自己的登录态。
+- **写盘原子化**：`state.json` / `notes.json` / peer 的 `settings.json` 先写临时文件再 rename，权限 `0600`。
+- **面板输入校验**：`chainId` 只收 `[A-Za-z0-9_-]`、≤64 字符；`__proto__`、`constructor`、带路径的键直接 400。
+- **交接文档含对话内容**（上一轮最后一段输出、会话标题、工作区路径）：`handoffs/` 按敏感目录对待，
+  别提交到公开仓库；`handoffRetentionDays` 可以按天清理。
 
 ## 已知边界
 
