@@ -1091,6 +1091,60 @@ test('撞棒闸：刚往手工交接目录写过东西的会话，handoff_now �
   assert.match(doc, /## 撞棒提示/)
 })
 
+test('撞棒闸：硬线命中手工交接就暂停自动接班；只读命令不算写过', async () => {
+  const manualDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manual-hard-'))
+  const docDir = fs.mkdtempSync(path.join(os.tmpdir(), 'collision-hard-'))
+  const fake = await load(
+    { dryRun: false, autoStart: true, handoffDir: docDir, manualHandoffDirs: [manualDir], settleMs: 5 },
+    { pressure: 650_000 },
+  )
+  // 只读命令（ls 交接目录）不该被当成「刚写过」
+  fake.handlers['session/event']({ id: 'session-readonly' }, {
+    type: 'tool/call',
+    data: { name: 'bash', arguments: JSON.stringify({ command: `ls ${manualDir}` }) },
+  })
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_now')
+  const ok = await def.execute({}, { agent: fakeAgent('session-readonly') })
+  assert.equal(ok.ok, true, '只读不该触发撞棒闸')
+
+  // 真写了：硬线自动路径要停手
+  fake.handlers['session/event']({ id: 'session-old' }, {
+    type: 'tool/call',
+    data: { name: 'write', arguments: JSON.stringify({ file_path: path.join(manualDir, 'hand.md') }) },
+  })
+  const before = fake.calls.schedule.filter((c) => c.op === 'create' && c.req?.target?.kind === 'new_once').length
+  await fake.handlers['agent/turn-stopping']({ agent: fakeAgent('session-old') })
+  const after = fake.calls.schedule.filter((c) => c.op === 'create' && c.req?.target?.kind === 'new_once').length
+  assert.equal(after, before, '撞棒时不该再起一棒')
+})
+
+test('state 裁剪：maxChains 只留最近 N 条已归档链', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-torch-prune-'))
+  const store = path.join(home, 'storages', 'dsh-torch')
+  fs.mkdirSync(store, { recursive: true })
+  const sessions = {
+    a: { handoff: { to: 'b', at: '2026-01-01T00:00:00.000Z' } },
+    b: { lastPct: 10 },
+    c: { handoff: { to: 'd', at: '2026-02-01T00:00:00.000Z' } },
+    d: { lastPct: 10 },
+    e: { handoff: { to: 'f', at: '2026-03-01T00:00:00.000Z' } },
+    f: { lastPct: 10 },
+  }
+  fs.writeFileSync(path.join(store, 'state.json'), JSON.stringify({ sessions }, null, 2), 'utf8')
+  fs.mkdirSync(path.join(home, 'storages'), { recursive: true })
+  fs.writeFileSync(
+    path.join(home, 'storages', 'workspace.json'),
+    JSON.stringify({ global: { archivedSessionIds: ['a', 'b', 'c', 'd', 'e', 'f'] } }),
+    'utf8',
+  )
+  process.env.DSH_HOME = home
+  seq += 1
+  const mod = await import('../index.js?smoke=' + seq)
+  mod.apply(fakeContext({ pressure: 1000 }).ctx, { dryRun: true, maxChains: 1 })
+  const st = JSON.parse(fs.readFileSync(path.join(store, 'state.json'), 'utf8'))
+  assert.deepEqual(Object.keys(st.sessions).sort(), ['e', 'f'], '只留最近一条链')
+})
+
 test('交接模型：起棒前钉到配置值，起完还原全局默认', async () => {
   const { calls } = await load(
     { dryRun: false, settleMs: 5, model: 'deepseek-flash', modelProvider: 'deepseek-account', reasoningEffort: 'low' },

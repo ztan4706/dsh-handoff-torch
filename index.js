@@ -199,6 +199,8 @@ export function apply(ctx, config = {}) {
     // 交接文档保留天数默认 0 = 不清（只清默认 handoffs 目录，自定义目录不动）。
     eventsMaxLines: Number(config.eventsMaxLines) > 0 ? Number(config.eventsMaxLines) : 2000,
     handoffRetentionDays: Number(config.handoffRetentionDays) > 0 ? Number(config.handoffRetentionDays) : 0,
+    // 1.5.6：state 只留最近 N 条链（在役链永远保留）；0 = 不裁。
+    maxChains: Number(config.maxChains) >= 0 ? Number(config.maxChains) : 200,
   }
 
   // 1.5.4：enabled:false 就是「整个插件不在」——不注册工具、不挂面板、不碰 dsh-peer。
@@ -389,6 +391,51 @@ export function apply(ctx, config = {}) {
   rotateEvents()
   pruneHandoffs()
 
+  /**
+   * 1.5.6：state 无界增长。只保留最近 maxChains 条链（在役链必留），
+   * 更老的已归档链从 state 里移除——交接文档还在盘上，链路史以 state 为准
+   * （删了就是删了，所以默认上限给得比较宽：200 条）。
+   */
+  function pruneState() {
+    const cap = cfg.maxChains
+    if (!(cap > 0)) return
+    let built
+    try {
+      built = buildChains(state.sessions || {}, metaOfSession, { archived: archivedSessionIds() })
+    } catch {
+      return
+    }
+    const active = built.chains.filter((c) => !c.archivedAll)
+    const archived = built.chains.filter((c) => c.archivedAll)
+    const keepChains = [...active, ...archived.slice(0, Math.max(0, cap - active.length))]
+    const keep = new Set()
+    for (const c of keepChains) for (const n of c.nodes) keep.add(n.sessionId)
+    // 兜底：没归档的会话、任何交接目标、欠着归档的会话都不删——
+    // 链视图只认「有边」的会话，但 relink / 待归档 / 还没收尾的接班可能暂时没有边。
+    const archivedSet = archivedSessionIds()
+    for (const [id, row] of Object.entries(state.sessions || {})) {
+      if (!archivedSet.has(id)) keep.add(id)
+      if (state.pendingArchives?.[id]) keep.add(id)
+    }
+    // 保留链上还有出边的会话所指的那一棒（避免留下半条边）。
+    for (const id of [...keep]) {
+      const to = state.sessions?.[id]?.handoff?.to
+      if (to) keep.add(String(to))
+    }
+    let removed = 0
+    for (const id of Object.keys(state.sessions)) {
+      if (keep.has(id)) continue
+      delete state.sessions[id]
+      if (state.pendingArchives) delete state.pendingArchives[id]
+      removed += 1
+    }
+    for (const id of Object.keys(state.titles || {})) if (!keep.has(id)) delete state.titles[id]
+    if (removed) {
+      persist()
+      log(`state 裁剪：移除 ${removed} 个旧会话（保留最近 ${cap} 条链）`)
+    }
+  }
+
   // ---------------------------------------------------------------- 与 dsh-peer 的耦合
   // peer 自己也有一整套「到线换棒 + 改钉」，两套同开会各起一个接班、各写一份文档
   // （三种撞法见 `项目\会话交接\复盘-20261129.md` 第七节）。
@@ -570,17 +617,18 @@ export function apply(ctx, config = {}) {
 
   // 「这条链是不是全归档了」要看 GUI 的归档名单：只靠交接边判断，尾巴会永远显示在役
   // （2026-12-02 复现的就是那条旧链）。
-  // 读 workspace.json 是热路径（面板 15 秒问一次），所以按 1.5 秒的窗口缓存，顺手兜住读失败。
-  let archivedCache = { at: 0, ids: new Set() }
+  // 读 workspace.json 是热路径（面板 15 秒问一次），按文件 mtime 缓存，顺手兜住读失败。
+  // 1.5.6：以前按 1.5 秒窗口缓存，启动时剪枝读过一次，紧接着 tests/工具改文件会读到旧名单。
+  let archivedCache = { mtime: -1, ids: new Set() }
   function archivedSessionIds() {
-    const now = Date.now()
-    if (now - archivedCache.at < 1500) return archivedCache.ids
     try {
+      const mtime = fs.statSync(WORKSPACE_FILE).mtimeMs
+      if (mtime === archivedCache.mtime) return archivedCache.ids
       const j = JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf8'))
       const list = Array.isArray(j?.global?.archivedSessionIds) ? j.global.archivedSessionIds : []
-      archivedCache = { at: now, ids: new Set(list.map(String)) }
+      archivedCache = { mtime, ids: new Set(list.map(String)) }
     } catch {
-      archivedCache = { at: now, ids: archivedCache.ids }
+      archivedCache = { mtime: -1, ids: archivedCache.ids }
     }
     return archivedCache.ids
   }
@@ -600,8 +648,11 @@ export function apply(ctx, config = {}) {
   }
 
   function invalidateArchivedCache() {
-    archivedCache = { at: 0, ids: archivedCache.ids }
+    archivedCache = { mtime: -1, ids: archivedCache.ids }
   }
+
+  // 放在 archivedSessionIds 的缓存声明之后：剪枝要读归档名单，早调会踩 TDZ。
+  pruneState()
 
   /** 这个会话还在跑吗：有 agent/status 记录就信它，没记录就再看它还在不在活列表里。 */
   function isSessionRunning(sessionId) {
@@ -742,16 +793,38 @@ export function apply(ctx, config = {}) {
       .toLowerCase()
   }
 
+  // 只管「写文件」的三件工具；bash/pwsh 里 `ls 交接目录` 这种读操作也会命中字符串，
+  // 以前会把正常交接误拦成「有人在做手工交接」。
+  const WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch'])
+
+  function writeTargetOf(name, raw) {
+    let args = null
+    try {
+      args = typeof raw === 'string' ? JSON.parse(raw) : raw
+    } catch {
+      return ''
+    }
+    if (!args || typeof args !== 'object') return ''
+    if (name === 'write' || name === 'edit') return String(args.file_path || args.path || '').trim()
+    if (name === 'apply_patch') {
+      const m = String(args.input || args.patch || '').match(/\*\*\* (?:Update|Add|Delete) File:\s*(.+)/)
+      return m ? m[1].trim() : ''
+    }
+    return ''
+  }
+
   ctx.on('session/event', (session, event) => {
     try {
       if (!event || event.type !== 'tool/call') return
       const name = String(event.data?.name || '')
-      if (!['write', 'edit', 'apply_patch', 'bash', 'pwsh'].includes(name)) return
-      const flat = flattenArgs(event.data?.arguments)
-      if (!flat) return
+      if (!WRITE_TOOLS.has(name)) return
+      const target = writeTargetOf(name, event.data?.arguments)
+      if (!target) return
+      const flatTarget = flattenArgs(target)
+      if (!flatTarget) return
       const hit = manualDirsNow().find((dir) => {
         const norm = String(dir).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
-        return norm && flat.includes(norm)
+        return norm && (flatTarget === norm || flatTarget.startsWith(norm + '/'))
       })
       if (!hit) return
       manualWrites.set(String(session?.id || ''), { at: Date.now(), dir: hit, tool: name })
@@ -1126,11 +1199,30 @@ export function apply(ctx, config = {}) {
    * 不搬的话：任务目标指向已归档会话，投递会被拒（schedule/target-archived），
    * 而且没有任何人会收到 —— 这就是「归档后任务悬空」的坑。
    */
+  // 1.5.6：以前只看第一页（200 个），多出来的任务留在已归档会话上。
+  async function allScheduleItems() {
+    const out = []
+    const seen = new Set()
+    for (let offset = 0; offset < 2000; offset += 200) {
+      const page = await ctx.schedule.list({ limit: 200, offset })
+      const items = Array.isArray(page) ? page : page?.items || []
+      let fresh = 0
+      for (const t of items) {
+        if (!t?.id || seen.has(t.id)) continue
+        seen.add(t.id)
+        out.push(t)
+        fresh += 1
+      }
+      // 不翻页的老实现会重复返回同一页：没有新东西就停。
+      if (items.length < 200 || fresh === 0) break
+    }
+    return out
+  }
+
   async function retargetSchedules(fromId, toId) {
     let moved = 0
     try {
-      const page = await ctx.schedule.list({ limit: 200 })
-      const items = page?.items || []
+      const items = await allScheduleItems()
       for (const t of items) {
         const tgt = t?.target
         if (!tgt || tgt.kind !== 'session' || String(tgt.sessionId) !== String(fromId)) continue
@@ -1511,6 +1603,27 @@ export function apply(ctx, config = {}) {
       const isFreshSuccessor = Boolean(state.lastHandoffTo) && row.handedAt === undefined && String(state.lastHandoffTo) === sessionId
       if (isFreshSuccessor && cfg.cooldownSeconds > 0 && last && Date.now() - last < cfg.cooldownSeconds * 1000) {
         event({ kind: 'cooldown', level: 'hard', sessionId, pct, waitSeconds: Math.ceil((cfg.cooldownSeconds * 1000 - (Date.now() - last)) / 1000) })
+        return
+      }
+      // 1.5.6：会话刚往手工交接目录写过东西 = 可能已经有人在交接；
+      // 自动再起一棒就是 12-04 那次撞车。暂停，等人工确认。
+      const clash = collisionOf(sessionId)
+      if (clash && cfg.autoStart) {
+        event({ kind: 'collision-blocked', level: 'hard', sessionId, dir: clash.dir, tool: clash.tool })
+        try {
+          await deliver(
+            nudgeText(
+              'hard',
+              pct,
+              thresholds,
+              Number(pressure?.contextWindow || 0),
+              '（检测到手工交接：自动接班已暂停；确认后可用 handoff_now force:true）',
+            ),
+            sessionId,
+          )
+        } catch {
+          /* 提醒投不进去也保持暂停 */
+        }
         return
       }
       // dryRun 不算「这个会话已经交接过了」：否则只干跑过一次的会话就再也不会真交接

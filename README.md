@@ -98,6 +98,7 @@ successor session automatically at the hard line. Thresholds are percentages of 
     collisionWindowMinutes: 15   # 撞棒判定窗口
     eventsMaxLines: 2000         # events.jsonl 超过 2MB 时只留最近 N 行
     handoffRetentionDays: 0      # >0 时清理默认 handoffs 目录里超过 N 天的文档（自定义 handoffDir 不动）
+    maxChains: 200               # state 只留最近 N 条已归档链；0 = 不裁（在役链永远保留）
 ```
 
 `readHint` / `registryPath` / `handoffHint` 是给不同工作区留的钩子：插件本身不假设你有固定的启动文件、状态文件或某一份登记表，这些由配置说。
