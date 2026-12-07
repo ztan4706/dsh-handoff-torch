@@ -761,6 +761,40 @@ test('每条链的阈值：接口存盘 / 读回 / 校验 / 恢复默认；顺�
   assert.equal(reset.code, 200)
   data = await getChains()
   assert.deepEqual(data.chains.find((c) => c.id === 'a').thresholds, { warnPercent: 50, hardPercent: 55, custom: false })
+
+  // 1.4.0：设为默认 = 写进 state，并清掉这条链的单独设置（让它立刻跟着新默认走）
+  const saveAgain = mkRes()
+  await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', warnPercent: 45, hardPercent: 50 }), saveAgain)
+  assert.equal(saveAgain.code, 200, saveAgain.body)
+  const setDef = mkRes()
+  await route.handler(
+    fakeReq('POST', '/api/dsh-torch/thresholds', { scope: 'default', chainId: 'a', warnPercent: 42, hardPercent: 48 }),
+    setDef,
+  )
+  assert.equal(setDef.code, 200, setDef.body)
+  data = await getChains()
+  assert.equal(data.defaults.warnPercent, 42, '默认值要读 state')
+  assert.equal(data.defaults.hardPercent, 48)
+  assert.deepEqual(
+    data.chains.find((c) => c.id === 'a').thresholds,
+    { warnPercent: 42, hardPercent: 48, custom: false },
+    '设为默认顺手清掉这条链的单独设置',
+  )
+
+  // 1.4.0：会话改名 → 节点带上曾用名（面板显示「（旧名→新名）」）
+  const pcDir = path.join(home, 'storages', 'session_projcache', 'sessions')
+  fs.mkdirSync(pcDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(pcDir, 'session-b.json'),
+    JSON.stringify({ record: { rows: { title: { val: 'renamed-b' } } } }),
+  )
+  data = await getChains()
+  let nodeB = data.chains.find((c) => c.id === 'a').nodes.find((n) => n.sessionId === 'b')
+  assert.equal(nodeB.title, 'renamed-b')
+  assert.equal(nodeB.titleFrom, 'demo-chain', '改名后要记住曾用名')
+  data = await getChains()
+  nodeB = data.chains.find((c) => c.id === 'a').nodes.find((n) => n.sessionId === 'b')
+  assert.equal(nodeB.titleFrom, 'demo-chain', '第二次刷新不该把曾用名清掉')
 })
 
 test('每条链的阈值：收尾判定用这条链自己的线，不用全局的', async () => {

@@ -235,6 +235,21 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  // 1.4.0：全局默认阈值可以「设为默认」写进 state —— 不重启、不改 profile 就能调。
+  // cfg 里的值只是出厂底线；面板写过的以 state 为准（改坏了删掉 globalDefaults 就回来）。
+  function defaultsNow() {
+    const g = state.globalDefaults
+    const w = Number(g?.warnPercent)
+    const h = Number(g?.hardPercent)
+    if (Number.isFinite(w) && Number.isFinite(h) && w >= 1 && h <= 99 && h > w) {
+      return { warnPercent: w, hardPercent: h }
+    }
+    return { warnPercent: cfg.warnPercent, hardPercent: cfg.hardPercent }
+  }
+
+  lastWarnPercent = defaultsNow().warnPercent
+  lastHardPercent = defaultsNow().hardPercent
+
   function event(row) {
     const rec = { at: iso(), ...row }
     recent.push(rec)
@@ -621,11 +636,12 @@ export function apply(ctx, config = {}) {
 
   /**
    * 把 state 里的交接边拼成链路快照；给了 sessionId 就顺带标出它在这一条链的第几棒。
-   * 只读：不写 state、不动文件（除了 projcache / workspace / notes 那三眼）。
+   * 只读交接边；唯一会写的是 1.4.0 的标题变更登记（state.titles）。
    * 备注挂在「链」上不是「会话」上：一条链用来干什么，说一次就够。
    */
   function chainsNow(sessionId = '') {
     const built = buildChains(state.sessions || {}, metaOfSession, { archived: archivedSessionIds() })
+    trackTitles(built.chains)
     for (const c of built.chains) {
       c.note = noteOf(c.id)
       c.thresholds = chainThresholds(c.id)
@@ -647,14 +663,51 @@ export function apply(ctx, config = {}) {
         : null,
       chains: built.chains,
       defaults: {
-        warnPercent: cfg.warnPercent,
-        hardPercent: cfg.hardPercent,
+        warnPercent: defaultsNow().warnPercent,
+        hardPercent: defaultsNow().hardPercent,
         budget: cfg.budget,
         denominator: 'window',
         window: Number(firstWindow(built.chains)) || 1048576,
       },
       compact: compactLineFor(windowOf(String(sessionId || '')) || firstWindow(built.chains)),
     }
+  }
+
+  /**
+   * 1.4.0：记住每个会话上一次看到的标题。面板每次刷新比对一次，
+   * 名字变了就在那一行后面标「（“曾用名”→“现用名”）」。
+   * 占位名（新会话 / New chat）不算曾用名，免得每条链都顶一串噪音。
+   */
+  const TITLE_PLACEHOLDERS = /^(新会话|新对话|未命名|untitled|new chat|new session)$/i
+  function trackTitles(chains = []) {
+    if (!state.titles || typeof state.titles !== 'object' || Array.isArray(state.titles)) state.titles = {}
+    let dirty = false
+    for (const c of chains) {
+      for (const n of c.nodes || []) {
+        const id = String(n.sessionId || '')
+        const title = String(n.title || '').trim()
+        if (!id || !title) continue
+        const rec = state.titles[id]
+        if (!rec || typeof rec !== 'object') {
+          state.titles[id] = { current: title }
+          dirty = true
+          continue
+        }
+        const prev = String(rec.current || '').trim()
+        if (prev && prev !== title) {
+          rec.previous = prev
+          rec.current = title
+          rec.changedAt = iso()
+          dirty = true
+        } else if (!prev) {
+          rec.current = title
+          dirty = true
+        }
+        const from = String(rec.previous || '').trim()
+        n.titleFrom = from && from !== title && !TITLE_PLACEHOLDERS.test(from) ? from : ''
+      }
+    }
+    if (dirty) persist()
   }
 
   // ---------------------------------------------------------------- 阈值（0.4.3）
@@ -718,7 +771,8 @@ export function apply(ctx, config = {}) {
     if (Number.isFinite(warnPercent) && Number.isFinite(hardPercent)) {
       return { warnPercent, hardPercent, custom: true }
     }
-    return { warnPercent: cfg.warnPercent, hardPercent: cfg.hardPercent, custom: false }
+    const d = defaultsNow()
+    return { warnPercent: d.warnPercent, hardPercent: d.hardPercent, custom: false }
   }
 
   /** 这条链交接时要把下一棒钉在哪个预设（空 = 沿用源会话）。 */
@@ -1345,7 +1399,7 @@ export function apply(ctx, config = {}) {
         ok: true,
         config: cfg,
         thresholds: {
-          defaults: { warnPercent: cfg.warnPercent, hardPercent: cfg.hardPercent },
+          defaults: { ...defaultsNow(), source: state.globalDefaults ? 'state' : 'config' },
           chainSettings: state.chainSettings,
           denominator: 'window',
         },
@@ -1728,6 +1782,27 @@ export function apply(ctx, config = {}) {
       //   · 只给 `preset` = 只改预设（`''` = 回到「继承源会话」），阈值不动。
       if (method === 'POST' && p === '/thresholds') {
         const body = await readBody(req)
+        // 1.4.0：把面板上的值设为「全局默认」。带 chainId 时顺手清掉这条链的单独设置，
+        // 让它立刻跟着新默认走——否则用户点完「设为默认」，当前这条链看着没变化。
+        if (body.scope === 'default') {
+          const warnPercent = Math.round(Number(body.warnPercent) * 10) / 10
+          const hardPercent = Math.round(Number(body.hardPercent) * 10) / 10
+          if (!Number.isFinite(warnPercent) || !Number.isFinite(hardPercent)) {
+            return sendJson(res, 400, { ok: false, error: '阈值要是数字' })
+          }
+          if (warnPercent < 1 || warnPercent > 98 || hardPercent > 99) {
+            return sendJson(res, 400, { ok: false, error: '阈值要在 1~99 之间' })
+          }
+          if (hardPercent <= warnPercent) {
+            return sendJson(res, 400, { ok: false, error: '硬线要大于动笔线' })
+          }
+          state.globalDefaults = { warnPercent, hardPercent, updatedAt: iso() }
+          const chainId = String(body.chainId || '').trim()
+          if (chainId) delete state.chainSettings[chainId]
+          persist()
+          event({ kind: 'defaults-set', warnPercent, hardPercent })
+          return sendJson(res, 200, { ok: true, defaults: defaultsNow() })
+        }
         const chainId = String(body.chainId || '').trim()
         if (!chainId) return sendJson(res, 400, { ok: false, error: 'chainId 不能为空' })
         const hasPreset = body.preset !== undefined
@@ -1886,7 +1961,7 @@ export function apply(ctx, config = {}) {
   }
 
   log(
-    `已加载：分母 物理窗口（读不到时退回 ${cfg.budget}），${cfg.warnPercent}% 提醒 / ${cfg.hardPercent}% 交接${cfg.dryRun ? '（dryRun）' : ''}`,
+    `已加载：分母 物理窗口（读不到时退回 ${cfg.budget}），${defaultsNow().warnPercent}% 提醒 / ${defaultsNow().hardPercent}% 交接${cfg.dryRun ? '（dryRun）' : ''}`,
   )
 
   // 1.0.1：重启后可能还留着「等这一轮结束再归档」的账。

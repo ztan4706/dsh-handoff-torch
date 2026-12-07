@@ -89,11 +89,18 @@ window.__ModuleLoader__.load({
       [data-hoff-msg]{font-size:11.5px;line-height:17px;padding:7px 9px;border-radius:8px;white-space:pre-wrap;
         background:var(--dsw-alias-bg-layer-4,rgba(128,128,128,.10))}
       [data-hoff-msg][data-tone="err"]{color:#d4553f}
-      [data-hoff-thr]{display:flex;flex-direction:column;gap:2px;padding:4px 0 8px;
+      [data-hoff-thr]{display:flex;align-items:flex-start;gap:18px;flex-wrap:wrap;padding:4px 0 8px;
         font-size:11px;line-height:17px;color:var(--dsw-alias-label-tertiary,#9aa0a6)}
-      [data-hoff-thr-title]{color:var(--dsw-alias-label-secondary,#c9ccd1);font-weight:600}
+      [data-hoff-thr-main]{flex:1 1 380px;min-width:0;display:flex;flex-direction:column;gap:2px}
+      [data-hoff-thr-side]{flex:0 1 230px;min-width:0;display:flex;flex-direction:column;gap:4px}
+      [data-hoff-thr-head]{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-bottom:2px}
+      [data-hoff-thr-title]{color:var(--dsw-alias-label-secondary,#c9ccd1);font-weight:600;font-size:12px}
       [data-hoff-thr-row]{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
       [data-hoff-thr-label]{flex:none;min-width:36px}
+      [data-hoff-seg]{display:flex;gap:4px;flex-wrap:wrap}
+      [data-hoff-btn][data-on="1"]{border-color:rgba(88,132,255,.55);background:rgba(88,132,255,.16);
+        color:#b9c8ff;font-weight:600}
+      [data-hoff-titlefrom]{font-size:11px;color:var(--dsw-alias-label-tertiary,#9aa0a6);font-style:italic}
       [data-hoff-hint]{opacity:.82}
       [data-hoff-thr-actions]{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:3px}
       [data-hoff-help]{display:flex;flex-direction:column;gap:6px;font-size:11.5px;line-height:17px}
@@ -110,7 +117,8 @@ window.__ModuleLoader__.load({
       [data-hoff-num]:focus{outline:none;border-color:var(--dsw-alias-accent,rgba(88,132,255,.5))}
       [data-hoff-select]{box-sizing:border-box;max-width:240px;padding:2px 6px;border-radius:6px;font:inherit;
         font-size:11.5px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.10));color:inherit;
-        border:1px solid transparent;cursor:pointer}
+        border:1px solid transparent;cursor:pointer;
+        box-shadow:inset 0 1px 0 rgba(255,255,255,.16),inset 0 0 10px rgba(255,255,255,.05)}
       [data-hoff-select]:hover{border-color:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.14))}
       [data-hoff-select]:focus{outline:none;border-color:var(--dsw-alias-accent,rgba(88,132,255,.5))}
       /* 收尾=橙黄，硬线=橙红：一眼分清哪个是提醒线、哪个是强制线 */
@@ -171,7 +179,11 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------ 链上的一行（一个会话）
     function ChainRow({ node, index, total, here, onActivate }) {
-      const when = node.status === 'active' ? '最后活动' : node.toCode ? '交出' : '归档'
+      // 1.4.0：时间和百分比只留一份，按「交接自 / 交接给 / 上下文」排在同一行。
+      // 以前「交出 12-06 22:55」和「交接给 x · 12-06 22:55」把同一个时间写了两遍。
+      const when = (iso) => (iso ? fmtAt(iso) : '—')
+      const titleChange =
+        node.titleFrom && node.title ? `（“${node.titleFrom}”→“${node.title}”）` : ''
       return h(
         'div',
         {
@@ -190,17 +202,12 @@ window.__ModuleLoader__.load({
           here ? h('span', { 'data-hoff-badge': '', 'data-tone': 'here' }, '当前会话') : null,
           h(
             'span',
-            { 'data-hoff-meta': '' },
-            `${when} ${fmtAt(node.at)} · ${node.pct == null ? '-' : node.pct + '%'}`,
-          ),
-          h(
-            'span',
             { 'data-hoff-links': '' },
-            h('span', {}, '交接自 ', node.fromCode ? h('b', {}, node.fromCode) : '-',
-              node.fromCode ? ` · ${fmtAt(node.fromAt)}` : ''),
-            h('span', {}, '交接给 ', node.toCode ? h('b', {}, node.toCode) : '-',
-              node.toCode ? ` · ${fmtAt(node.at)}` : ''),
+            `交接自：${node.fromCode ? when(node.fromAt) : '—'}；`,
+            `交接给：${node.toCode ? when(node.at) : '—'}；`,
+            `上下文：${node.pct == null ? '—' : node.pct + '%'}`,
           ),
+          titleChange ? h('span', { 'data-hoff-titlefrom': '' }, titleChange) : null,
         ),
       )
     }
@@ -236,6 +243,8 @@ window.__ModuleLoader__.load({
       const [dialogNode, setDialogNode] = React.useState(null)
       const [openKeys, setOpenKeys] = React.useState(() => new Set())
       const [helpOpen, setHelpOpen] = React.useState(false)
+      // 1.4.0：默认只显示最近三棒（当前会话 + 前两棒），省得一条长链一屏放不下。
+      const [rowsMode, setRowsMode] = React.useState('recent3')
 
       const load = React.useCallback(async () => {
         try {
@@ -321,6 +330,26 @@ window.__ModuleLoader__.load({
           'div',
           { 'data-hoff-top': '' },
           h('div', { 'data-hoff-note': '' }, '在役在最上面；点一行打开那个会话；链名右边能写备注；每条链能单独设交接阈值。'),
+          h(
+            'div',
+            { 'data-hoff-seg': '' },
+            ...[
+              ['current', '只显示当前'],
+              ['recent3', '显示近三轮'],
+              ['all', '显示全部'],
+            ].map(([key, label]) =>
+              h(
+                'button',
+                {
+                  key,
+                  'data-hoff-btn': '',
+                  'data-on': rowsMode === key ? '1' : '0',
+                  onClick: () => setRowsMode(key),
+                },
+                label,
+              ),
+            ),
+          ),
           h('button', { 'data-hoff-btn': '', onClick: load }, snap.loading ? '读取中…' : '刷新'),
           h('button', { 'data-hoff-btn': '', onClick: () => setHelpOpen(true) }, '上下文阈值解释'),
         ),
@@ -341,7 +370,10 @@ window.__ModuleLoader__.load({
               snap.loading ? '读取中…' : '还没有接力记录——第一次交接之后，这里会出一条链。',
             )
           : h('div', { 'data-hoff-list': '' }, ordered.map((c) => {
-              const rows = [...c.nodes].reverse() // 新→旧：在役在最上面
+              const allRows = [...c.nodes].reverse() // 新→旧：在役在最上面
+              const rows =
+                rowsMode === 'all' ? allRows : rowsMode === 'current' ? allRows.slice(0, 1) : allRows.slice(0, 3)
+              const hiddenRows = allRows.length - rows.length
               const collapsed = !c.active && !openKeys.has(c.id)
               const toggle = () => {
                 const next = new Set(openKeys)
@@ -388,6 +420,9 @@ window.__ModuleLoader__.load({
                           onActivate: activate,
                         }),
                       ),
+                      hiddenRows > 0
+                        ? h('div', { 'data-hoff-links': '' }, `更早 ${hiddenRows} 棒未显示`)
+                        : null,
                     ),
               )
             })),
@@ -464,7 +499,7 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { 'data-hoff-dialog-body': '' },
-            `分母只有一个：物理窗口（${fmt(win)}）。右上角的百分比、这里的阈值、DSH 的压缩线，全用这一个分母，可以直接比大小。`,
+            `分母只有一个：物理窗口（${fmt(win)}）。右上角的百分比、这里的阈值、DSH 当前会话压缩阈值，全用这一个分母，可以直接比大小。`,
           ),
           h(
             'div',
@@ -485,7 +520,7 @@ window.__ModuleLoader__.load({
               `${fmt(hardTok - warnTok)} token（${hardPct - warnPct}%）就是收尾缓冲：写完交接、点着下一棒，实测吃掉 1~2 万。`,
             ),
             row('换模型/换窗口', '分母跟着 provider 报的窗口走：窗口变小，同样的百分比对应的 token 也跟着变小，不会失配。'),
-            row('链上自己改', '改的百分比，分母同样是物理窗口；DSH 压缩线只用来对照，不参与判定。'),
+            row('链上自己改', '改的百分比，分母同样是物理窗口；DSH 当前会话压缩阈值只用来对照，不参与判定。'),
           ),
           h(
             'div',
@@ -533,6 +568,7 @@ window.__ModuleLoader__.load({
         try {
           await onSave?.(chain.id, vals)
           setEditing(false)
+          if (vals.scope === 'default') setMsg('已设为默认')
         } catch (err) {
           setMsg(String(err?.message ?? err))
         } finally {
@@ -565,11 +601,85 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { 'data-hoff-thr': '', onClick: (e) => e.stopPropagation(), onMouseDown: (e) => e.stopPropagation() },
-        h('div', { 'data-hoff-thr-title': '' }, '交接阈值：'),
         h(
           'div',
-          { 'data-hoff-thr-row': '' },
-          h('span', { 'data-hoff-thr-label': '' }, '接班预设：'),
+          { 'data-hoff-thr-main': '' },
+          h(
+            'div',
+            { 'data-hoff-thr-head': '' },
+            h('span', { 'data-hoff-thr-title': '' }, '交接阈值'),
+            h(
+              'button',
+              {
+                'data-hoff-btn': '',
+                disabled: busy || !th.custom,
+                title: '把这条链恢复成全局默认',
+                onClick: () => run({ reset: true }),
+              },
+              '回归默认',
+            ),
+            h(
+              'button',
+              {
+                'data-hoff-btn': '',
+                disabled: busy || !valid,
+                title: '把这里的收尾 / 硬线设为所有链的默认',
+                onClick: () => run({ scope: 'default', warnPercent: warnNum, hardPercent: hardNum }),
+              },
+              '设为默认',
+            ),
+            th.custom ? h('span', { 'data-hoff-badge': '' }, '单独设') : null,
+          ),
+          h(
+            'div',
+            { 'data-hoff-thr-row': '' },
+            h('span', { 'data-hoff-thr-label': '' }, '收尾：'),
+            pctInput(warnPct, setWarnPct, 1, 98, '收尾线：到这里模型开始判断并填写交接内容', 'warn'),
+            h('span', {}, ` %，约 ${fmtTok(warnNum)} Token`),
+            h('span', { 'data-hoff-hint': '' }, '（到这里模型开始判断并填写交接内容）'),
+          ),
+          h(
+            'div',
+            { 'data-hoff-thr-row': '' },
+            h('span', { 'data-hoff-thr-label': '' }, '硬线：'),
+            pctInput(hardPct, setHardPct, 2, 99, '硬线：极限阈值，插件会强制进行交接', 'hard'),
+            h('span', {}, ` %，约 ${fmtTok(hardNum)} Token`),
+            h('span', { 'data-hoff-hint': '' }, '（极限阈值，插件会强制进行交接）'),
+          ),
+          h(
+            'div',
+            { 'data-hoff-thr-actions': '' },
+            dirty
+              ? h(
+                  'button',
+                  {
+                    'data-hoff-btn': '',
+                    disabled: !valid || busy,
+                    onClick: () => run({ warnPercent: warnNum, hardPercent: hardNum }),
+                  },
+                  busy ? '保存中…' : '保存',
+                )
+              : null,
+            compact
+              ? h(
+                  'span',
+                  {
+                    'data-hoff-meta': '',
+                    title: `DSH 自动压缩：${compact.tokens.toLocaleString()} tokens · 窗口 ${compact.window.toLocaleString()} · ${compact.basis}`,
+                  },
+                  `DSH当前会话压缩阈值 ${compact.ratio}%`,
+                )
+              : null,
+            overCompact
+              ? h('span', { 'data-hoff-warn': '' }, `硬线 ≈ ${Math.round(hardTokens).toLocaleString()} Token，已越过压缩线，会先被整段摘要`)
+              : null,
+            msg ? h('span', { 'data-hoff-warn': '' }, msg) : null,
+          ),
+        ),
+        h(
+          'div',
+          { 'data-hoff-thr-side': '' },
+          h('div', { 'data-hoff-thr-head': '' }, h('span', { 'data-hoff-thr-title': '' }, '接班预设')),
           h(
             'select',
             {
@@ -586,58 +696,7 @@ window.__ModuleLoader__.load({
               h('option', { key: p.id, value: p.id }, p.name && p.name !== p.id ? `${p.name}（${p.id}）` : p.id),
             ),
           ),
-          h('span', { 'data-hoff-hint': '' }, chain.preset ? `（交接后起在 ${chain.preset}）` : '（不选 = 跟这一棒一样）'),
-        ),
-        h(
-          'div',
-          { 'data-hoff-thr-row': '' },
-          h('span', { 'data-hoff-thr-label': '' }, '收尾：'),
-          pctInput(warnPct, setWarnPct, 1, 98, '收尾线：到这里模型开始判断并填写交接内容', 'warn'),
-          h('span', {}, ` %，约 ${fmtTok(warnNum)} Token`),
-          h('span', { 'data-hoff-hint': '' }, '（到这里模型开始判断并填写交接内容）'),
-        ),
-        h(
-          'div',
-          { 'data-hoff-thr-row': '' },
-          h('span', { 'data-hoff-thr-label': '' }, '硬线：'),
-          pctInput(hardPct, setHardPct, 2, 99, '硬线：极限阈值，插件会强制进行交接', 'hard'),
-          h('span', {}, ` %，约 ${fmtTok(hardNum)} Token`),
-          h('span', { 'data-hoff-hint': '' }, '（极限阈值，插件会强制进行交接）'),
-        ),
-        h(
-          'div',
-          { 'data-hoff-thr-actions': '' },
-          dirty
-            ? h(
-                'button',
-                {
-                  'data-hoff-btn': '',
-                  disabled: !valid || busy,
-                  onClick: () => run({ warnPercent: warnNum, hardPercent: hardNum }),
-                },
-                busy ? '保存中…' : '保存',
-              )
-            : null,
-          h(
-            'button',
-            { 'data-hoff-btn': '', disabled: busy, title: '复位为 65% / 70% 的默认线', onClick: () => run({ reset: true }) },
-            '默认',
-          ),
-          th.custom ? h('span', { 'data-hoff-badge': '' }, '单独设') : null,
-          compact
-            ? h(
-                'span',
-                {
-                  'data-hoff-meta': '',
-                  title: `DSH 自动压缩：${compact.tokens.toLocaleString()} tokens · 窗口 ${compact.window.toLocaleString()} · ${compact.basis}`,
-                },
-                `DSH 压缩线 ${compact.ratio}%`,
-              )
-            : null,
-          overCompact
-            ? h('span', { 'data-hoff-warn': '' }, `硬线 ≈ ${Math.round(hardTokens).toLocaleString()} Token，已越过压缩线，会先被整段摘要`)
-            : null,
-          msg ? h('span', { 'data-hoff-warn': '' }, msg) : null,
+          h('span', { 'data-hoff-hint': '' }, chain.preset ? `交接后起在 ${chain.preset}` : '不选 = 跟这一棒一样'),
         ),
       )
     }
