@@ -607,6 +607,13 @@ test('备注挂在链上：POST /note {chainId} 存盘，GET /chains 的链带�
   await route.handler(fakeReq('GET', '/api/dsh-torch/chains'), again)
   const cleared = JSON.parse(again.body).chains.find((c) => c.id === 'a')
   assert.equal(cleared.note, '')
+
+  // 1.5.1：请求体里的键先过 safeKey，__proto__ / 路径字符一律拒掉
+  for (const bad of ['__proto__', 'a/../b', 'constructor', '']) {
+    const badRes = mkRes()
+    await route.handler(fakeReq('POST', '/api/dsh-torch/note', { chainId: bad, text: 'x' }), badRes)
+    assert.equal(badRes.code, 400, `chainId=${JSON.stringify(bad)} 该被拒`)
+  }
 })
 
 test('chain_relink 工具：把指错的一棒改回来，链立刻接上、并写盘', async () => {
@@ -795,6 +802,13 @@ test('每条链的阈值：接口存盘 / 读回 / 校验 / 恢复默认；顺�
   await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', warnPercent: 70, hardPercent: 60 }), bad)
   assert.equal(bad.code, 400)
   assert.match(JSON.parse(bad.body).error, /硬线要大于动笔线/)
+
+  const badKey = mkRes()
+  await route.handler(
+    fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: '__proto__', warnPercent: 40, hardPercent: 45 }),
+    badKey,
+  )
+  assert.equal(badKey.code, 400, '__proto__ 这类键不该进 state')
 
   const reset = mkRes()
   await route.handler(fakeReq('POST', '/api/dsh-torch/thresholds', { chainId: 'a', reset: true }), reset)

@@ -232,10 +232,29 @@ export function apply(ctx, config = {}) {
   function persist() {
     try {
       fs.mkdirSync(STORE_DIR, { recursive: true })
-      fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2) + '\n', 'utf8')
+      writeJsonAtomic(STATE_FILE, state)
     } catch (err) {
       warn('state 写盘失败：' + err.message)
     }
+  }
+
+  /**
+   * 1.5.1：写盘先落同目录临时文件，再 rename 覆盖。
+   * 直接覆盖时进程被杀会留下半个 JSON，下次启动整份状态都读不回来。
+   * mode 0o600：状态里有会话标题、链路和阈值，POSIX 上不该给同机别人读。
+   */
+  function writeJsonAtomic(file, value) {
+    const tmp = `${file}.tmp-${process.pid}`
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    fs.renameSync(tmp, file)
+  }
+
+  // 面板接口的键来自请求体：别让 "__proto__" / "constructor" 这类键钻进 state 或 notes。
+  const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+  function safeKey(raw) {
+    const s = String(raw || '').trim()
+    if (!s || s.length > 64 || UNSAFE_KEYS.has(s)) return ''
+    return /^[A-Za-z0-9_-]+$/.test(s) ? s : ''
   }
 
   // 1.4.0：全局默认阈值可以「设为默认」写进 state —— 不重启、不改 profile 就能调。
@@ -259,7 +278,7 @@ export function apply(ctx, config = {}) {
     while (recent.length > 20) recent.shift()
     try {
       fs.mkdirSync(STORE_DIR, { recursive: true })
-      fs.appendFileSync(EVENTS_FILE, JSON.stringify(rec) + '\n', 'utf8')
+      fs.appendFileSync(EVENTS_FILE, JSON.stringify(rec) + '\n', { encoding: 'utf8', mode: 0o600 })
     } catch (err) {
       warn('事件写不进去：' + err.message)
     }
@@ -289,7 +308,8 @@ export function apply(ctx, config = {}) {
     if (cur.handoff === value) return false
     cur.handoff = value
     fs.mkdirSync(path.dirname(PEER_SETTINGS), { recursive: true })
-    fs.writeFileSync(PEER_SETTINGS, JSON.stringify(cur, null, 2) + '\n', 'utf8')
+    // peer 的 settings.json 里有它的 token：按 600 写，别让同机别人读到。
+    writeJsonAtomic(PEER_SETTINGS, cur)
     return true
   }
 
@@ -624,7 +644,14 @@ export function apply(ctx, config = {}) {
   function saveNotes() {
     try {
       fs.mkdirSync(STORE_DIR, { recursive: true })
-      fs.writeFileSync(NOTES_FILE, JSON.stringify(notesCache || {}, null, 2) + '\n', 'utf8')
+      // 备注是外部输入：只留最近的 500 条，别让它无限长。
+      const notes = notesCache || {}
+      const keys = Object.keys(notes)
+      if (keys.length > 500) {
+        keys.sort((a, b) => String(notes[a]?.updatedAt || '').localeCompare(String(notes[b]?.updatedAt || '')))
+        for (const k of keys.slice(0, keys.length - 500)) delete notes[k]
+      }
+      writeJsonAtomic(NOTES_FILE, notes)
     } catch (err) {
       warn('备注写盘失败：' + err.message)
     }
@@ -1794,9 +1821,12 @@ export function apply(ctx, config = {}) {
       // 备注：{ chainId, text }，空文本等于删掉这条。备注属于「链」，不属于单个会话。
       if (method === 'POST' && p === '/note') {
         const body = await readBody(req)
-        const chainId = String(body.chainId || '').trim()
-        if (!chainId) return sendJson(res, 400, { ok: false, error: 'chainId 不能为空' })
-        const text = String(body.text || '').trim().slice(0, 200)
+        const chainId = safeKey(body.chainId)
+        if (!chainId) return sendJson(res, 400, { ok: false, error: 'chainId 不合法' })
+        const text = String(body.text || '')
+          .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '')
+          .trim()
+          .slice(0, 200)
         const notes = readNotes()
         if (text) notes[chainId] = { text, updatedAt: iso() }
         else delete notes[chainId]
@@ -1826,8 +1856,8 @@ export function apply(ctx, config = {}) {
           event({ kind: 'defaults-reset-all' })
           return sendJson(res, 200, { ok: true, defaults: defaultsNow() })
         }
-        const chainId = String(body.chainId || '').trim()
-        if (!chainId) return sendJson(res, 400, { ok: false, error: 'chainId 不能为空' })
+        const chainId = safeKey(body.chainId)
+        if (!chainId) return sendJson(res, 400, { ok: false, error: 'chainId 不合法' })
         const hasPreset = body.preset !== undefined
         const hasNumbers = body.warnPercent != null && body.hardPercent != null
         const hasViewMode = body.viewMode !== undefined

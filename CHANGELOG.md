@@ -1,5 +1,18 @@
 # 变更日志
 
+## 1.5.1 — 2026-12-07
+
+**安全加固：面板接口的外部输入、写盘方式、文件权限。**
+
+- **`chainId` 先过 `safeKey`**：只收 `[A-Za-z0-9_-]`、≤64 字符，`__proto__` / `constructor` /
+  `prototype` 和带 `/` `..` 的键直接 400。以前这些键会被当成 `state.chainSettings` / `notes.json`
+  的对象键写进去。
+- **原子写**：`state.json` / `notes.json` / peer 的 `settings.json` 改成「写临时文件 → rename」，
+  进程被杀不会留下半个 JSON；写入权限 `0600`（状态里有会话标题、链路和阈值）。
+- **`events.jsonl` 按 0600 追加**；peer 的 settings 里有 token，同样 0600。
+- **备注上限**：`notes.json` 只保留最近 500 条（按 `updatedAt`），备注文本先剥控制字符再截 200 字。
+- 冒烟仍是 41 条，新增两组断言：`__proto__` / 路径字符的 `chainId` 必须 400。
+
 ## 1.5.0 — 2026-12-07
 
 **第三方安装者视角的第一轮。** 重点是「装得上、看得懂、不会被默认值吓到」。
