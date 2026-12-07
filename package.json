@@ -1,9 +1,9 @@
-{
+﻿{
   "name": "dsh-handoff-torch",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
-  "description": "Session handoff for DeepSeek Harness: at 65% it nudges the session to wrap up, at 70% it writes the handoff document, starts the successor with the same agent preset and permission preset, hands over the last assistant output, and archives the old session. Keeps a per-chain handoff timeline so parallel chains cannot take over each other's sessions.",
+  "description": "Session handoff for DeepSeek Harness: at 50% of the model window it nudges the session to wrap up; at 55% it writes the handoff document, starts the successor with the same agent preset and permission preset, hands over the last assistant output, and archives the old session. Keeps a per-chain handoff timeline so parallel chains cannot take over each other's sessions.",
   "repository": {
     "type": "git",
     "url": "https://github.com/ztan4706/dsh-handoff-torch.git"
@@ -40,6 +40,14 @@
   "engines": {
     "node": ">=22",
     "dsh": ">=0.2.2-rc.1 <0.3.0"
+  },
+  "peerDependencies": {
+    "zod": "*"
+  },
+  "peerDependenciesMeta": {
+    "zod": {
+      "optional": true
+    }
   },
   "dsh": {
     "bundle": {

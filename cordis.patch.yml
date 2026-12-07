@@ -8,7 +8,7 @@
         budget: 500000      # 只在读不到 contextWindow 时当兜底分母
         warnPercent: 50
         hardPercent: 55
-        autoStart: true
+        autoStart: false    # 默认只提醒；要自动起接班再改 true
         dryRun: false
         handoffDir: ''      # 空 = <DSH_HOME>/storages/dsh-torch/handoffs
         registryPath: ''    # 可选：接班 prompt 里提醒登记会话的那份表

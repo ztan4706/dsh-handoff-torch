@@ -1,12 +1,13 @@
-// dsh-torch —— 到线就交接：65% 提醒收尾，70% 写文档、起下一棒、拷权限、归档旧会话。
+// dsh-torch —— 到线就交接：50% 提醒收尾，55% 写文档、起下一棒、拷权限、归档旧会话
+// （百分比按物理窗口算，可在面板按链覆盖；1.5.0 起第三方默认不开自动起棒）。
 //
 // 为什么是插件：会话开头的规则文件看不见上下文压力；而且旧会话不能归档自己。
 // 分工：插件管「什么时候、带什么参数」，启动流程管「起来的是不是那个角色」。
 //
 // 接线：
 //   * 监听 agent/turn-stopping（每轮收尾）读 tokenMeter 的 contextPressure；
-//   * 65% → 往本会话投一条提醒（同一个会话只投一次）；
-//   * 70% → 写交接文档 → schedule 起 new_once（显式带 agentPreset）→ 等新会话现身
+//   * 50% → 往本会话投一条提醒（同一个会话只投一次）；
+//   * 55% → 写交接文档 → schedule 起 new_once（显式带 agentPreset）→ 等新会话现身
 //            → permissionPresets.set(新, current(旧)) → 归档旧会话 → 记 events.jsonl；
 //   * 对外一个工具 handoff_status，能看配置、最近事件、每个会话的档位。
 import fs from 'node:fs'
@@ -151,7 +152,6 @@ export function apply(ctx, config = {}) {
     budget: Number(config.budget) > 0 ? Number(config.budget) : DEFAULTS.budget,
     warnPercent: Number(config.warnPercent) > 0 ? Number(config.warnPercent) : DEFAULTS.warnPercent,
     hardPercent: Number(config.hardPercent) > 0 ? Number(config.hardPercent) : DEFAULTS.hardPercent,
-    autoStart: config.autoStart !== false,
     dryRun: config.dryRun === true,
     cooldownSeconds: Number(config.cooldownSeconds) >= 0 ? Number(config.cooldownSeconds) : 300,
     handoffDir: String(config.handoffDir || '').trim(),
@@ -159,6 +159,9 @@ export function apply(ctx, config = {}) {
     // 为什么需要：新会话由 schedule 拉起，第一轮可能在我们拷权限之前就跑起来了，
     // 加上 profile 默认可能是 workspace-write + ask，没人盯着会卡在审批上。
     forcePermission: String(config.forcePermission || '').trim(),
+    // 1.5.0：默认不自动起棒。自动接班会花钱、会新建会话，
+    // 第三方装完不该在没同意的情况下发生；要用就在 profile 里显式写 autoStart: true。
+    autoStart: config.autoStart === true,
     // 1.2.1：接班棒用哪个预设（空 = 沿用源会话）。
     // 为什么要能强制：源会话跑的是 cordis，接力后还是 cordis；想让它从某一棒起换成精简预设，
     // 只能在这里钉。

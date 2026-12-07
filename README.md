@@ -1,4 +1,4 @@
-# dsh-torch
+# dsh-handoff-torch
 
 > 给 DeepSeek Harness 用的「会话接力」插件：上下文到线时提醒收尾、写交接文档、起下一棒、继承权限、归档旧会话，
 > 并把一棒接一棒的会话串成一条能回看的链。**传火炬，不是断掉重开。**
@@ -67,7 +67,7 @@
     budget: 500000      # 只在读不到 contextWindow 时当兜底分母
     warnPercent: 50
     hardPercent: 55
-    autoStart: true     # false = 到硬线只提醒，不起会话
+    autoStart: false    # 默认只提醒；要自动起接班就改成 true（会花钱、会新建会话）
     dryRun: false
     cooldownSeconds: 300
     settleMs: 1500      # 旧会话这一轮结束后，隔多久再归档（别在收尾函数里撕掉回话）
@@ -93,15 +93,46 @@
 `readHint` / `registryPath` / `handoffHint` 一律清空，prompt 里也不会出现房主的启动文件与登记表。
 多房间共用一台机器时用 `workspaceRules` 逐屋给配置（最长 `match` 优先）。
 
-## 装
+## 装（第三方）
 
 DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没有也能交接）。
+**不要从 npm 装**——npm 上没有这个包；公开发布只走 GitHub Releases。
+
+1. 打开 [Releases](https://github.com/ztan4706/dsh-handoff-torch/releases)，下载
+   `dsh-handoff-torch-<版本>.tgz`（不是 `-src.tar.gz`，那个是整仓源码）。
+2. 任选一种装法：
+   - 设置 → 插件 → 安装本地包，选那个 tgz；
+   - 或命令行：`dsh plugin --profile <profile> add <tgz 的绝对路径>`。
+3. **重启 DSH**（插件模块按 URL 缓存，不重启不生效）。
+4. 自检三件事：
+   - 让模型调 `handoff_status()`：`panel.mounted` 应为 `true`；
+   - 设置页出现「交接链路」；
+   - 会话状态栏出现 `handoff xx%`。
+
+### 源码安装（开发 / 没有插件管理器时）
 
 1. 把本目录放到任意位置（或 git clone 下来）。
 2. `~/.dsh/profiles/<profile>/node_modules/dsh-handoff-torch` 建 junction/symlink 指过去（`link:` 不会自己建）。
 3. profile 的 `package.json`：`dependencies` 加 `"dsh-handoff-torch": "link:<本目录>"`，`dsh.profile.bundles` 加一行。
 4. profile 的 `cordis.patch.yml` 加一条挂载（见上）。
-5. **重启 DSH**（插件模块按 URL 缓存，不重启不生效）。
+5. 重启 DSH。
+
+## 第一次运行
+
+- **默认只提醒，不自动起棒**（`autoStart: false`）。到硬线它会写交接文档并提醒，但不会新建会话；
+  确认想让它自动接班，再在 profile 里写 `autoStart: true`。
+- 默认阈值是窗口的 **50% 收尾 / 55% 硬线**，在「交接链路」里可以按链改。
+- 多模型环境建议钉 `modelProvider` / `model`：模型是全局默认，谁在顶栏切过一次，之后起的会话都跟着走；
+  不钉就可能把接班棒起在错的模型上。
+- 第一次交接后，`storages/dsh-torch/` 下会出现 `state.json` / `events.jsonl`，`handoffs/` 里是文档。
+
+## 升级与卸载
+
+- **升级**：装新版 tgz（覆盖同一个包名）→ 重启 DSH。`state.json` 会原样保留。
+- **卸载**：从 profile 移除 bundle / 依赖 → 重启 DSH。卸载后检查 `dsh-peer` 的设置：
+  本插件在加载时会把 peer 的 `handoff` 改成 `off`，正常卸载会还原；如果 **崩溃或强杀** 后卸载，
+  可能留在 `off`，那时 peer 也不会再交接。
+- **数据清理**：`handoffs/` 下的文档不会自动删；不要了就按目录清，`state.json` 里的链路历史删了就没了。
 
 ## 运行环境
 

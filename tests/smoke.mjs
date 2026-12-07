@@ -127,7 +127,12 @@ async function load(config, opts = {}) {
   seq += 1
   const mod = await import('../index.js?smoke=' + seq)
   const fake = fakeContext(opts)
-  mod.apply(fake.ctx, config)
+  // 1.5.0 起默认 autoStart=false；这里大多数用例验的是「到了线要交接」，
+  // 所以没显式给 autoStart 的用例按 true 跑。默认关的行为有单独的用例。
+  const effective = Object.prototype.hasOwnProperty.call(config || {}, 'autoStart')
+    ? config
+    : { ...(config || {}), autoStart: true }
+  mod.apply(fake.ctx, effective)
   return { ...fake, mod, home }
 }
 
@@ -147,6 +152,18 @@ test('apply() 注册了 turn-stopping 和七个工具', async () => {
     'handoff_now',
     'handoff_wait',
   ])
+})
+
+test('第三方默认：不写 autoStart 时到硬线只提醒，不自动起棒', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-torch-default-off-'))
+  process.env.DSH_HOME = home
+  seq += 1
+  const mod = await import('../index.js?smoke=' + seq)
+  const fake = fakeContext({ pressure: 650_000 })
+  mod.apply(fake.ctx, { dryRun: false })
+  await fake.handlers['agent/turn-stopping']({ agent: fakeAgent('session-default-off') })
+  const created = fake.calls.schedule.filter((c) => c.op === 'create' && c.req?.target?.kind === 'new_once')
+  assert.equal(created.length, 0, '默认不该自动起棒')
 })
 
 test('工具必须带 output{schema,render}——DSH 0.2.2-rc.5 缺了直接拒绝加载', async () => {

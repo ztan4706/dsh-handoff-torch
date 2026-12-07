@@ -455,6 +455,7 @@ window.__ModuleLoader__.load({
         h(ResetAllDialog, {
           open: resetAllOpen,
           busy: resetBusy,
+          defaults: data?.defaults,
           onClose: () => setResetAllOpen(false),
           onConfirm: resetAllDefaults,
         }),
@@ -463,8 +464,11 @@ window.__ModuleLoader__.load({
     }
 
     // 顶部「恢复全局默认」的确认：不可撤销的是所有链的阈值，备注 / 预设 / 显示方式不动。
-    function ResetAllDialog({ open, busy, onClose, onConfirm }) {
+    function ResetAllDialog({ open, busy, defaults, onClose, onConfirm }) {
       if (!open) return null
+      // 别把 50/55 写死在文案里：profile 改过默认值时，弹窗要说实际值。
+      const warnPct = Number(defaults?.warnPercent) || 50
+      const hardPct = Number(defaults?.hardPercent) || 55
       return h(
         'div',
         { 'data-hoff-backdrop': '', onClick: onClose },
@@ -475,7 +479,7 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { 'data-hoff-dialog-body': '' },
-            '是否将所有会话链恢复为默认值（“50% 收尾，55% 硬线”）？备注、接班预设和显示方式不会动。',
+            `是否将所有会话链恢复为默认值（“${warnPct}% 收尾，${hardPct}% 硬线”）？备注、接班预设和显示方式不会动。`,
           ),
           h(
             'div',
