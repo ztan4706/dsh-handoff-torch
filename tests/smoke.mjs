@@ -197,6 +197,20 @@ test('硬线起棒失败：不留「已交接」，下一轮还能重试', async
   assert.equal(st.sessions['session-fail']?.handedAt, undefined, '失败不能留下 handedAt')
 })
 
+test('state.json 损坏：先改名留档，再从空白开始（不静默覆盖）', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-torch-corrupt-'))
+  const store = path.join(home, 'storages', 'dsh-torch')
+  fs.mkdirSync(store, { recursive: true })
+  fs.writeFileSync(path.join(store, 'state.json'), '{not json', 'utf8')
+  process.env.DSH_HOME = home
+  seq += 1
+  const mod = await import('../index.js?smoke=' + seq)
+  const fake = fakeContext({ pressure: 1000 })
+  mod.apply(fake.ctx, { dryRun: true })
+  const files = fs.readdirSync(store)
+  assert.ok(files.some((f) => f.startsWith('state.json.corrupt-')), '坏文件要留档')
+})
+
 test('数据收缩：handoffRetentionDays 到期清掉默认 handoffs 目录里的旧文档', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-torch-retention-'))
   const dir = path.join(home, 'storages', 'dsh-torch', 'handoffs')

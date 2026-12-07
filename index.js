@@ -230,7 +230,30 @@ export function apply(ctx, config = {}) {
 
   if (MIGRATED_FILES) log(`改名搬家：从 storages/dsh-handoff 搬了 ${MIGRATED_FILES} 个文件过来`)
 
-  const state = readJson(STATE_FILE, { sessions: {} })
+  // 1.5.5：state.json 解析失败不再静默清零。先把它改名留档，再从头开始——
+  // 否则下一次 persist 会把损坏的原文件整份盖掉（链路史 / titles / pendingArchives 全没）。
+  function readJsonWithBackup(file, fallback) {
+    let text
+    try {
+      text = fs.readFileSync(file, 'utf8')
+    } catch {
+      return fallback
+    }
+    try {
+      return JSON.parse(text)
+    } catch (err) {
+      const bad = `${file}.corrupt-${Date.now()}`
+      try {
+        fs.renameSync(file, bad)
+        warn(`解析失败，原文件已备份到 ${bad}：` + err.message)
+      } catch {
+        warn('解析失败，且备份原文件也失败：' + err.message)
+      }
+      return fallback
+    }
+  }
+
+  const state = readJsonWithBackup(STATE_FILE, { sessions: {} })
   if (!state.sessions || typeof state.sessions !== 'object') state.sessions = {}
   // 每条链自己的交接阈值（0.4.3）：{ [chainId]: { warnPercent, hardPercent, updatedAt } }
   // 没设过的链用 cordis.patch.yml 里的全局值——默认就是 55 / 60（窗口口径）。
@@ -748,7 +771,8 @@ export function apply(ctx, config = {}) {
   let notesCache = null
   function readNotes() {
     if (notesCache && typeof notesCache === 'object') return notesCache
-    const raw = readJson(NOTES_FILE, {})
+    // 1.5.5：备注文件坏了也别静默清零，先留一份 .corrupt。
+    const raw = readJsonWithBackup(NOTES_FILE, {})
     notesCache = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
     return notesCache
   }
