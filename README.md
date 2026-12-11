@@ -142,6 +142,8 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 - **交接模型默认继承源会话**（1.6.1）：起棒前把全局默认换成源会话此刻的模型，起完还原；
   所以每条链照自己那条会话的模型换代，不用为每条链钉配置。
   想固定钉就填 `modelProvider` / `model`（优先于继承）；`inheritModel: false` 退回「跟当时的全局默认」。
+- **全局默认是机器级的**（1.6.2）：torch 把「钉 → 起棒 → 还原」排队串行，并在还原前比对；
+  如果起棒窗口里有人手动切了默认，torch 会保留他的选择（记 `model-restore-skip`），不盖回去。
 - 第一次交接后，`storages/dsh-torch/` 下会出现 `state.json` / `events.jsonl`，`handoffs/` 里是文档。
 
 ## 升级与卸载

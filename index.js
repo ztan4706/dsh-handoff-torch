@@ -270,7 +270,7 @@ export function apply(ctx, config = {}) {
   if (!state.chainSettings || typeof state.chainSettings !== 'object') state.chainSettings = {}
   // 1.0.1：等这一轮结束后再归档的名单：{ [oldSessionId]: { to, at, docPath, deadline } }
   if (!state.pendingArchives || typeof state.pendingArchives !== 'object') state.pendingArchives = {}
-  // 1.6.2：哪些会话是 torch 自己起的接班（{ [id]: { at, t, renamed } }）。
+  // 1.6.0：哪些会话是 torch 自己起的接班（{ [id]: { at, t, renamed } }）。
   // 它们接手后会把名字补成源会话的标题——那是交接的一部分，不算「用户改名」，
   // 不该在链路里留一条改名记录（2026-12-11 房东点出来的）。
   if (!state.spawned || typeof state.spawned !== 'object') state.spawned = {}
@@ -1033,7 +1033,7 @@ export function apply(ctx, config = {}) {
         }
         const prev = String(rec.current || '').trim()
         if (prev && prev !== title) {
-          // 1.6.2：接班那一棒落名（新会话 → 源会话的标题）是交接自带的，不记「曾用名」。
+          // 1.6.0：接班那一棒落名（新会话 → 源会话的标题）是交接自带的，不记「曾用名」。
           if (consumeSpawnRename(id)) {
             rec.current = title
             rec.previous = ''
@@ -1392,6 +1392,19 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  // 1.6.2：全局默认的「钉 → 起棒 → 还原」必须串行。两条链在同几秒过线时，
+  // B 可能起在 A 钉的模型下，或 B 晚还原把默认留在 A 的值上。用进程内 Promise 链排队；
+  // 还原前再比对一次（CAS），窗口里有人手动切了默认就不覆盖。
+  let modelGate = Promise.resolve()
+  function withModelGate(task) {
+    const run = modelGate.then(task)
+    modelGate = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
   async function runHandoff(agent, pressure, pct, reason, summary = '', opts = {}) {
     // 1.5.4：配置只能加严，不能被调用方放松。profile 写 dryRun:true 的安装，
     // 模型不带参数调 handoff_now 也不该真起会话。
@@ -1524,101 +1537,116 @@ export function apply(ctx, config = {}) {
     })
 
     let newId = null
-    // 起棒前把默认模型换成目标值；起完（finally）无论成败都还原。
-    // 1.6.1：目标值可以是固定钉，也可以是源会话此刻的模型（继承）；本来就相同就不动。
-    let modelPin = null
-    if (modelWanted) {
-      try {
-        const dm = ctx.get?.('agentDefaultModel')
-        if (dm && typeof dm.currentSelection === 'function' && typeof dm.saveSelection === 'function') {
-          const prev = dm.currentSelection()
-          let next
-          if (modelWanted.mode === 'inherit') {
-            next = { provider: modelWanted.provider, model: modelWanted.model }
-            if (modelWanted.reasoningEffort) next.reasoningEffort = modelWanted.reasoningEffort
+    const spawnWithModelPin = async () => {
+      // 起棒前把默认模型换成目标值；起完（finally）无论成败都还原。
+      // 1.6.1：目标值可以是固定钉，也可以是源会话此刻的模型（继承）；本来就相同就不动。
+      let modelPin = null
+      if (modelWanted) {
+        try {
+          const dm = ctx.get?.('agentDefaultModel')
+          if (dm && typeof dm.currentSelection === 'function' && typeof dm.saveSelection === 'function') {
+            const prev = dm.currentSelection()
+            let next
+            if (modelWanted.mode === 'inherit') {
+              next = { provider: modelWanted.provider, model: modelWanted.model }
+              if (modelWanted.reasoningEffort) next.reasoningEffort = modelWanted.reasoningEffort
+            } else {
+              next = { ...prev }
+              if (modelWanted.model) next.model = modelWanted.model
+              if (modelWanted.provider) next.provider = modelWanted.provider
+              if (modelWanted.reasoningEffort) next.reasoningEffort = modelWanted.reasoningEffort
+            }
+            const same =
+              String(prev?.provider || '') === String(next.provider || '') &&
+              String(prev?.model || '') === String(next.model || '') &&
+              String(prev?.reasoningEffort || '') === String(next.reasoningEffort || '')
+            if (same) {
+              event({ kind: 'model-skip', sessionId, mode: modelWanted.mode, selection: { ...prev } })
+            } else {
+              await dm.saveSelection(next)
+              modelPin = { dm, prev, next }
+              event({ kind: 'model-pin', sessionId, from: prev, to: next, mode: modelWanted.mode })
+            }
           } else {
-            next = { ...prev }
-            if (modelWanted.model) next.model = modelWanted.model
-            if (modelWanted.provider) next.provider = modelWanted.provider
-            if (modelWanted.reasoningEffort) next.reasoningEffort = modelWanted.reasoningEffort
+            warn('配了交接模型，但拿不到 agentDefaultModel —— 这一棒按当时的默认值起')
           }
-          const same =
-            String(prev?.provider || '') === String(next.provider || '') &&
-            String(prev?.model || '') === String(next.model || '') &&
-            String(prev?.reasoningEffort || '') === String(next.reasoningEffort || '')
-          if (same) {
-            event({ kind: 'model-skip', sessionId, mode: modelWanted.mode, selection: { ...prev } })
-          } else {
-            await dm.saveSelection(next)
-            modelPin = { dm, prev, next }
-            event({ kind: 'model-pin', sessionId, from: prev, to: next, mode: modelWanted.mode })
-          }
-        } else {
-          warn('配了交接模型，但拿不到 agentDefaultModel —— 这一棒按当时的默认值起')
+        } catch (err) {
+          warn('钉交接模型失败（这一棒按默认值起）：' + err.message)
+          event({ kind: 'error', where: 'model-pin', sessionId, message: String(err.message || err) })
         }
-      } catch (err) {
-        warn('钉交接模型失败（这一棒按默认值起）：' + err.message)
-        event({ kind: 'error', where: 'model-pin', sessionId, message: String(err.message || err) })
       }
-    }
-    const restoreModelPin = async () => {
-      if (!modelPin) return
-      const { dm, prev, next } = modelPin
-      modelPin = null
-      try {
-        await dm.saveSelection(prev)
-        event({ kind: 'model-restore', sessionId, to: prev })
-      } catch (err) {
-        warn(
-          `还原默认模型失败，现在默认是 ${JSON.stringify(next)}（想要 ${JSON.stringify(prev)}）：` + err.message,
-        )
-        event({ kind: 'error', where: 'model-restore', message: String(err.message || err) })
+      const restoreModelPin = async () => {
+        if (!modelPin) return
+        const { dm, prev, next } = modelPin
+        modelPin = null
+        try {
+          // 1.6.2：CAS——默认仍是本棒钉进去的值才还原；窗口里有人（用户 / 另一个 host）改过就保留。
+          const current = typeof dm.currentSelection === 'function' ? dm.currentSelection() : null
+          const stillPinned =
+            String(current?.provider || '') === String(next.provider || '') &&
+            String(current?.model || '') === String(next.model || '') &&
+            String(current?.reasoningEffort || '') === String(next.reasoningEffort || '')
+          if (!stillPinned) {
+            event({ kind: 'model-restore-skip', sessionId, pinned: next, current })
+            warn('起棒期间全局默认被改过，不覆盖：默认留在 ' + JSON.stringify(current))
+            return
+          }
+          await dm.saveSelection(prev)
+          event({ kind: 'model-restore', sessionId, to: prev })
+        } catch (err) {
+          warn(
+            `还原默认模型失败，现在默认是 ${JSON.stringify(next)}（想要 ${JSON.stringify(prev)}）：` + err.message,
+          )
+          event({ kind: 'error', where: 'model-restore', message: String(err.message || err) })
+        }
       }
-    }
 
-    try {
-      const before = new Set((sessions()?.list?.() || []).map((s) => String(s.id)))
-      const create = {}
-      if (cwd) create.cwd = cwd
-      if (presetForChild) create.agentPreset = presetForChild
-      const task = await ctx.schedule.create({
-        title: 'dsh-torch 接班',
-        prompt,
-        timing: { kind: 'at', at: FAR_FUTURE },
-        target: { kind: 'new_once', create },
-      })
-      let runResult = null
-      for (let i = 0; i < 30; i += 1) {
-        const r = await ctx.schedule.run({ id: task.id })
-        runResult = r
-        if (r && r.code === 'schedule_execution_pending') {
-          await new Promise((done) => setTimeout(done, 400))
-          continue
-        }
-        break
-      }
-      // 1.5.4：优先用 run 返回的 sessionId；拿不到再退回「列表差集」。
-      // 1.5.7：预约的接班 id 在 target.sessionId 上（create 时就预留），不是顶层字段。
-      const fromRun = String(runResult?.target?.sessionId || runResult?.sessionId || runResult?.data?.sessionId || '')
-      if (!newId && /^session-/.test(fromRun)) newId = fromRun
-      for (let i = 0; i < 40 && !newId; i += 1) {
-        const fresh = (sessions()?.list?.() || []).filter((s) => !before.has(String(s.id)) && String(s.id) !== sessionId)
-        if (fresh.length) newId = String(fresh[fresh.length - 1].id)
-        else await new Promise((done) => setTimeout(done, 250))
-      }
       try {
-        await ctx.schedule.edit({ id: task.id, action: 'delete' })
-      } catch {
-        /* ignore */
+        const before = new Set((sessions()?.list?.() || []).map((s) => String(s.id)))
+        const create = {}
+        if (cwd) create.cwd = cwd
+        if (presetForChild) create.agentPreset = presetForChild
+        const task = await ctx.schedule.create({
+          title: 'dsh-torch 接班',
+          prompt,
+          timing: { kind: 'at', at: FAR_FUTURE },
+          target: { kind: 'new_once', create },
+        })
+        let runResult = null
+        for (let i = 0; i < 30; i += 1) {
+          const r = await ctx.schedule.run({ id: task.id })
+          runResult = r
+          if (r && r.code === 'schedule_execution_pending') {
+            await new Promise((done) => setTimeout(done, 400))
+            continue
+          }
+          break
+        }
+        // 1.5.4：优先用 run 返回的 sessionId；拿不到再退回「列表差集」。
+        // 1.5.7：预约的接班 id 在 target.sessionId 上（create 时就预留），不是顶层字段。
+        const fromRun = String(runResult?.target?.sessionId || runResult?.sessionId || runResult?.data?.sessionId || '')
+        if (!newId && /^session-/.test(fromRun)) newId = fromRun
+        for (let i = 0; i < 40 && !newId; i += 1) {
+          const fresh = (sessions()?.list?.() || []).filter((s) => !before.has(String(s.id)) && String(s.id) !== sessionId)
+          if (fresh.length) newId = String(fresh[fresh.length - 1].id)
+          else await new Promise((done) => setTimeout(done, 250))
+        }
+        try {
+          await ctx.schedule.edit({ id: task.id, action: 'delete' })
+        } catch {
+          /* ignore */
+        }
+      } catch (err) {
+        warn('起接班失败：' + err.message)
+        event({ kind: 'error', where: 'create-successor', sessionId, message: String(err.message || err) })
+      } finally {
+        // 起完（或失败）立刻把默认模型还原：这一闸是全局的，不能一直按着。
+        await restoreModelPin()
       }
-    } catch (err) {
-      warn('起接班失败：' + err.message)
-      event({ kind: 'error', where: 'create-successor', sessionId, message: String(err.message || err) })
-    } finally {
-      // 起完（或失败）立刻把默认模型还原：这一闸是全局的，不能一直按着。
-      await restoreModelPin()
     }
-    // 1.6.2：记下这一棒是 torch 起的——它接手时会把名字补上，那次改名不该算「用户改名」。
+    // 1.6.2：整段排队——两条链同几秒过线时，后来者等前一条还原完再钉。
+    await withModelGate(spawnWithModelPin)
+    // 1.6.0：记下这一棒是 torch 起的——它接手时会把名字补上，那次改名不该算「用户改名」。
     if (newId) markSpawned(newId)
 
     // 1.2.0：forcePermission 只对房主房间生效。替别人的房间放宽权限，方向不对——
@@ -1982,7 +2010,7 @@ export function apply(ctx, config = {}) {
       if (!title) throw new Error('session_rename: title must not be empty')
       const sid = String(session.id ?? '')
       const snapshot = service.rename(session, title)
-      // 1.6.2：接班那一棒的落名是交接自带的，不进链路账本。
+      // 1.6.0：接班那一棒的落名是交接自带的，不进链路账本。
       if (consumeSpawnRename(sid)) persist()
       else event({ kind: 'tool-rename', sessionId: sid, title })
       return { ok: true, session: sid, title: snapshot?.title ?? title }

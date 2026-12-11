@@ -423,7 +423,7 @@ window.__ModuleLoader__.load({
                   ? null
                   : h(ChainThresholds, {
                       chain: c,
-                      // 1.6.2：分母按**这条链自己的窗口**算。以前一律用当前会话的窗口，
+                      // 1.6.0：分母按**这条链自己的窗口**算。以前一律用当前会话的窗口，
                       // 于是在 1M 的会话里看 512k 那条链，50% 会被算成 52 万而不是 26 万。
                       windowTokens: c.compact?.window || data?.compact?.window || data?.defaults?.window,
                       defaults: data?.defaults,

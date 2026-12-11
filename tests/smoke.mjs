@@ -991,7 +991,7 @@ test('每条链的阈值：接口存盘 / 读回 / 校验 / 恢复默认；顺�
   assert.equal(nodeB.titleFrom, 'demo-chain', '第二次刷新不该把曾用名清掉')
 })
 
-test('接班那一棒的落名不算「改名」（1.6.2）', async () => {
+test('接班那一棒的落名不算「改名」（1.6.0）', async () => {
   const home = seededHome({
     a: { title: 'demo-chain', lastPct: 70, handoff: { to: 'b', at: '2026-12-01T10:00:00.000Z', pct: 70 } },
     b: { title: 'demo-chain', lastPct: 10 },
@@ -1029,7 +1029,7 @@ test('接班那一棒的落名不算「改名」（1.6.2）', async () => {
   assert.equal(nodeB.titleFrom || '', '', '接班落名不该被记成曾用名')
 })
 
-test('链路卡的窗口：按这条链自己的窗口算（1.6.2）', async () => {
+test('链路卡的窗口：按这条链自己的窗口算（1.6.0）', async () => {
   const home = seededHome({
     a: { title: 'demo-chain', lastPct: 50, handoff: { to: 'b', at: '2026-12-01T10:00:00.000Z', pct: 50 } },
     b: { title: 'demo-chain', lastPct: 10 },
@@ -1313,6 +1313,29 @@ test('交接模型：固定钉优先于继承（1.6.1）', async () => {
   await def.execute({ force: true }, { agent: src })
   assert.equal(calls.modelSaves.length, 2)
   assert.equal(calls.modelSaves[0].model, 'deepseek-flash', '固定钉不该被继承覆盖')
+})
+
+test('交接模型：起棒期间默认被改过，还原时不覆盖（1.6.2）', async () => {
+  const fake = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_now')
+  const dm = fake.ctx.get('agentDefaultModel')
+  const origCreate = fake.ctx.schedule.create
+  fake.ctx.schedule.create = async (req) => {
+    if (req?.target?.kind === 'new_once') {
+      // 模拟起棒窗口里有人在顶栏换成了别的模型
+      await dm.saveSelection({ provider: 'deepseek-account', model: 'deepseek-pro' })
+    }
+    return origCreate(req)
+  }
+  const src = fakeAgent('session-old', '/workspace/demo', {
+    provider: 'strata-qwen4',
+    model: 'qwen4-35b-a3b-ud-iq3_xxs',
+  })
+  await def.execute({ force: true }, { agent: src })
+  assert.equal(fake.calls.modelSaves.length, 2, '钉一次、手动切一次')
+  assert.equal(fake.calls.modelSaves[1].model, 'deepseek-pro', '手动的值不被还原盖回去')
+  const events = fs.readFileSync(path.join(fake.home, 'storages', 'dsh-torch', 'events.jsonl'), 'utf8')
+  assert.match(events, /model-restore-skip/)
 })
 
 test('路人房间：forcePermission 不越界，继承源会话的权限', async () => {
