@@ -87,9 +87,10 @@ successor session automatically at the hard line. Thresholds are percentages of 
     handoffDir: ''      # 空 = <DSH_HOME>/storages/dsh-torch/handoffs
     registryPath: ''    # 可选：接班 prompt 里提醒登记会话的那份表
     forcePermission: '' # 空 = 跟旧会话走
-    model: ''           # 交接棒要起在哪个模型；空 = 跟当时的全局默认
+    model: ''           # 固定钉：交接棒要起在哪个模型；空 = 不钉
     modelProvider: ''   # 与 model 配套
     reasoningEffort: '' # 思考强度；空 = 不钉
+    inheritModel: true  # 没固定钉时，接班棒继承源会话此刻的模型；false = 跟当时的全局默认
     readHint: ''        # 可选：接班时先读什么（项目自己的启动约定）
     handoffHint: ''     # 可选：提醒线里“怎么写交接”的那一句
     roomRoot: ''        # 房主协议适用范围；空 = 不校验（老行为）
@@ -138,8 +139,9 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 - **默认只提醒，不自动起棒**（`autoStart: false`）。到硬线它会写交接文档并提醒，但不会新建会话；
   确认想让它自动接班，再在 profile 里写 `autoStart: true`。
 - 默认阈值是窗口的 **50% 收尾 / 55% 硬线**，在「交接链路」里可以按链改。
-- 多模型环境建议钉 `modelProvider` / `model`：模型是全局默认，谁在顶栏切过一次，之后起的会话都跟着走；
-  不钉就可能把接班棒起在错的模型上。
+- **交接模型默认继承源会话**（1.6.1）：起棒前把全局默认换成源会话此刻的模型，起完还原；
+  所以每条链照自己那条会话的模型换代，不用为每条链钉配置。
+  想固定钉就填 `modelProvider` / `model`（优先于继承）；`inheritModel: false` 退回「跟当时的全局默认」。
 - 第一次交接后，`storages/dsh-torch/` 下会出现 `state.json` / `events.jsonl`，`handoffs/` 里是文档。
 
 ## 升级与卸载

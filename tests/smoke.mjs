@@ -99,7 +99,7 @@ function fakeContext({ pressure, permission = 'danger-full-access', noController
   return { ctx, handlers, calls, cleanups }
 }
 
-function fakeAgent(id = 'session-old', cwd = '/workspace/demo') {
+function fakeAgent(id = 'session-old', cwd = '/workspace/demo', model = null) {
   return {
     ctx: {},
     session: {
@@ -111,6 +111,8 @@ function fakeAgent(id = 'session-old', cwd = '/workspace/demo') {
         { role: 'assistant', content: [{ type: 'text', text: '这一段是上一轮最后说的话。' }] },
       ],
     },
+    // 1.6.1：源会话此刻的模型（真 Agent 上就是 agent.model.current()）。
+    ...(model ? { model: { current: () => model } } : {}),
   }
 }
 
@@ -1258,11 +1260,59 @@ test('交接模型：起棒前钉到配置值，起完还原全局默认', async
   assert.ok(calls.defs.some((d) => d.name === 'handoff_now'))
 })
 
-test('交接模型：没配就不碰全局默认', async () => {
+test('交接模型：没配、源会话也读不到模型，就不碰全局默认', async () => {
   const { calls } = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 })
   const def = calls.defs.find((d) => d.name === 'handoff_now')
   await def.execute({ force: true }, { agent: fakeAgent('session-old') })
   assert.deepEqual(calls.modelSaves, [])
+})
+
+test('交接模型：没钉配置时继承源会话此刻的模型（1.6.1）', async () => {
+  const { calls } = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  const src = fakeAgent('session-old', '/workspace/demo', {
+    provider: 'strata-qwen4',
+    model: 'qwen4-35b-a3b-ud-iq3_xxs',
+  })
+  const out = await def.execute({ force: true }, { agent: src })
+  assert.equal(out.to, 'session-new')
+  assert.equal(calls.modelSaves.length, 2, '换成源会话模型一次、还原一次')
+  assert.deepEqual(calls.modelSaves[0], { provider: 'strata-qwen4', model: 'qwen4-35b-a3b-ud-iq3_xxs' })
+  assert.deepEqual(
+    calls.modelSaves[1],
+    { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' },
+    '还原成起棒前的全局默认',
+  )
+  const doc = fs.readFileSync(out.docPath, 'utf8')
+  assert.match(doc, /沿用源会话/)
+  assert.match(doc, /strata-qwen4\/qwen4-35b-a3b-ud-iq3_xxs/)
+})
+
+test('交接模型：源会话模型和全局默认相同就不写配置（1.6.1）', async () => {
+  const { calls } = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  const src = fakeAgent('session-old', '/workspace/demo', {
+    provider: 'deepseek-account',
+    model: 'deepseek-flash',
+    reasoningEffort: 'high',
+  })
+  await def.execute({ force: true }, { agent: src })
+  assert.deepEqual(calls.modelSaves, [], '同一个模型不白写一次 profile')
+})
+
+test('交接模型：固定钉优先于继承（1.6.1）', async () => {
+  const { calls } = await load(
+    { dryRun: false, settleMs: 5, model: 'deepseek-flash', modelProvider: 'deepseek-account', reasoningEffort: 'low' },
+    { pressure: 600_000 },
+  )
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  const src = fakeAgent('session-old', '/workspace/demo', {
+    provider: 'strata-qwen4',
+    model: 'qwen4-35b-a3b-ud-iq3_xxs',
+  })
+  await def.execute({ force: true }, { agent: src })
+  assert.equal(calls.modelSaves.length, 2)
+  assert.equal(calls.modelSaves[0].model, 'deepseek-flash', '固定钉不该被继承覆盖')
 })
 
 test('路人房间：forcePermission 不越界，继承源会话的权限', async () => {

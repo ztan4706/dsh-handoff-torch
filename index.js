@@ -168,13 +168,18 @@ export function apply(ctx, config = {}) {
     // 为什么要能强制：源会话跑的是 cordis，接力后还是 cordis；想让它从某一棒起换成精简预设，
     // 只能在这里钉。
     preset: String(config.preset || '').trim(),
-    // 1.2.0：交接棒要起在哪个模型上（空 = 跟当时的全局默认走）。
+    // 1.2.0：交接棒要起在哪个模型上（固定钉；空 = 不钉）。
     // 为什么需要：模型选择是**全局默认**，谁在顶栏切过一次，之后起的会话都跟着走——
     // 「DSH 维护」那条链就因为这样两次起在了千问上。schedule 的 create 只认 cwd/agentPreset，
     // 没有模型字段，所以只能借「全局默认」这一道闸：起棒前改成目标值，起完立刻还原。
     model: String(config.model || '').trim(),
     modelProvider: String(config.modelProvider || '').trim(),
     reasoningEffort: String(config.reasoningEffort || '').trim(),
+    // 1.6.1：没固定钉的时候，默认**继承源会话此刻的模型**。
+    // 为什么：固定钉是全机器的，一条链钉 qwen4，另一条链（deepseek-flash）交接时也会被换成 qwen4。
+    // 继承读的是源会话自己的 modelSelection（pending → 最近请求 → 建会话 options），
+    // 每条链照自己的模型换代，不用为每条链改配置。inheritModel:false 才退回「跟当时的全局默认」。
+    inheritModel: config.inheritModel !== false,
     // 会话登记表是可选的：不配就不在 prompt 里提这一句。
     registryPath: String(config.registryPath || ''),
     // 接班时「先读什么」由每个项目自己说（空 = 通用说法）。
@@ -1345,6 +1350,48 @@ export function apply(ctx, config = {}) {
     return moved
   }
 
+  // 1.6.1：交接模型决议。固定钉（cfg.model）优先；否则继承源会话此刻实际用的模型
+  // （agent.model.current()：待切换的 pending → 最近一次请求 → 建会话时的 options）。
+  // 读不到就不碰全局默认（退回「跟当时的默认」）——老宿主、纯假 agent 都走这条。
+  function resolveHandoffModel(agent) {
+    if (cfg.model) {
+      return {
+        mode: 'pin',
+        provider: cfg.modelProvider,
+        model: cfg.model,
+        reasoningEffort: cfg.reasoningEffort || '',
+        label: `${cfg.modelProvider ? cfg.modelProvider + '/' : ''}${cfg.model}${cfg.reasoningEffort ? ' · ' + cfg.reasoningEffort : ''}`,
+      }
+    }
+    if (!cfg.inheritModel) return null
+    let sel = null
+    try {
+      const current = agent?.model?.current?.()
+      if (current && current.provider && current.model) sel = current
+    } catch {
+      /* 老宿主 / 假 agent 可能没有 model */
+    }
+    if (!sel) {
+      // 兜底：最近一次请求头。活会话一定有；只有它才读得到「上一轮到底用的哪个模型」。
+      try {
+        const header = agent?.session?.requestHeader?.()
+        const config = header?.config
+        if (config && config.provider && config.model) sel = config
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!sel) return null
+    const effort = sel.reasoningEffort ? String(sel.reasoningEffort) : ''
+    return {
+      mode: 'inherit',
+      provider: String(sel.provider),
+      model: String(sel.model),
+      reasoningEffort: effort,
+      label: `${sel.provider}/${sel.model}${effort ? ' · ' + effort : ''}（沿用源会话）`,
+    }
+  }
+
   async function runHandoff(agent, pressure, pct, reason, summary = '', opts = {}) {
     // 1.5.4：配置只能加严，不能被调用方放松。profile 写 dryRun:true 的安装，
     // 模型不带参数调 handoff_now 也不该真起会话。
@@ -1354,10 +1401,10 @@ export function apply(ctx, config = {}) {
     const preset = presetOf(agent)
     const presetSources = presetSourcesOf(agent)
     const permission = permissionOf(agent)
-    // 1.2.0：配置里要这一棒起在哪个模型上（空 = 不钉，跟当时的全局默认）。
-    const modelWant = cfg.model
-      ? `${cfg.modelProvider ? cfg.modelProvider + '/' : ''}${cfg.model}${cfg.reasoningEffort ? ' · ' + cfg.reasoningEffort : ''}`
-      : ''
+    // 1.6.1：交接棒起在哪个模型。固定钉优先；没钉就继承源会话此刻的模型；
+    // 都读不到就不碰全局默认（跟当时的默认走）。
+    const modelWanted = resolveHandoffModel(agent)
+    const modelWant = modelWanted?.label || ''
     // 接班棒要的预设：本次调用的 preset 优先（只影响这一棒），其次配置里的默认，最后沿用源会话。
     // 为什么要有「本次」这一档：插件配置是**全机器**的，钉成 code 会把「DSH 维护」那条链也一起钉错。
     const presetForChild = String(opts.preset || '').trim() || chainPreset(chainIdFor(sessionId)) || cfg.preset || preset
@@ -1477,20 +1524,35 @@ export function apply(ctx, config = {}) {
     })
 
     let newId = null
-    // 起棒前把默认模型钉到配置值；起完（finally）无论成败都还原。
+    // 起棒前把默认模型换成目标值；起完（finally）无论成败都还原。
+    // 1.6.1：目标值可以是固定钉，也可以是源会话此刻的模型（继承）；本来就相同就不动。
     let modelPin = null
-    if (cfg.model || cfg.reasoningEffort) {
+    if (modelWanted) {
       try {
         const dm = ctx.get?.('agentDefaultModel')
         if (dm && typeof dm.currentSelection === 'function' && typeof dm.saveSelection === 'function') {
           const prev = dm.currentSelection()
-          const next = { ...prev }
-          if (cfg.model) next.model = cfg.model
-          if (cfg.modelProvider) next.provider = cfg.modelProvider
-          if (cfg.reasoningEffort) next.reasoningEffort = cfg.reasoningEffort
-          await dm.saveSelection(next)
-          modelPin = { dm, prev, next }
-          event({ kind: 'model-pin', sessionId, from: prev, to: next })
+          let next
+          if (modelWanted.mode === 'inherit') {
+            next = { provider: modelWanted.provider, model: modelWanted.model }
+            if (modelWanted.reasoningEffort) next.reasoningEffort = modelWanted.reasoningEffort
+          } else {
+            next = { ...prev }
+            if (modelWanted.model) next.model = modelWanted.model
+            if (modelWanted.provider) next.provider = modelWanted.provider
+            if (modelWanted.reasoningEffort) next.reasoningEffort = modelWanted.reasoningEffort
+          }
+          const same =
+            String(prev?.provider || '') === String(next.provider || '') &&
+            String(prev?.model || '') === String(next.model || '') &&
+            String(prev?.reasoningEffort || '') === String(next.reasoningEffort || '')
+          if (same) {
+            event({ kind: 'model-skip', sessionId, mode: modelWanted.mode, selection: { ...prev } })
+          } else {
+            await dm.saveSelection(next)
+            modelPin = { dm, prev, next }
+            event({ kind: 'model-pin', sessionId, from: prev, to: next, mode: modelWanted.mode })
+          }
         } else {
           warn('配了交接模型，但拿不到 agentDefaultModel —— 这一棒按当时的默认值起')
         }
@@ -1610,8 +1672,8 @@ export function apply(ctx, config = {}) {
             `| 核验 | ${presetCheck.ok ? '一致' : '**不一致——接班先按实际值判断自己的身份**'} |`,
             ...(modelWant
               ? [
-                  `| 模型（钉的） | \`${modelWant}\` |`,
-                  '| 模型闸 | 起棒前改全局默认、起完已还原；模型没有「按会话」的写口 |',
+                  `| 模型 | \`${modelWant}\` |`,
+                  `| 模型闸 | ${modelWanted?.mode === 'inherit' ? '起棒前把全局默认换成源会话的模型、起完已还原' : '起棒前改全局默认、起完已还原'}；模型没有「按会话」的写口 |`,
                 ]
               : []),
             '',
