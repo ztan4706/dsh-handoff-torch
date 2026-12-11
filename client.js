@@ -152,6 +152,14 @@ window.__ModuleLoader__.load({
       return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
     }
 
+    /** 窗口大小写成 1M / 512k / 200k 这种，卡片上标清楚「这条链的分母是多少」。 */
+    const fmtWindow = (n) => {
+      const v = Number(n) || 0
+      if (v >= 1048576) return Math.round((v / 1048576) * 10) / 10 + 'M'
+      if (v >= 1024) return Math.round(v / 1024) + 'k'
+      return v ? String(v) : '—'
+    }
+
     // ------------------------------------------------------------ 状态栏角标
     function HandoffPercent(props) {
       let view
@@ -399,7 +407,12 @@ window.__ModuleLoader__.load({
                   { 'data-hoff-head': '', 'data-clickable': c.active ? '0' : '1', onClick: c.active ? undefined : toggle },
                   c.active ? null : h('span', { 'data-hoff-caret': '' }, collapsed ? '▸' : '▾'),
                   h('span', { 'data-hoff-name': '' }, c.name),
-                  h('span', { 'data-hoff-meta': '' }, `${c.nodes.length} 棒 · 最近 ${fmtAt(c.updatedAt)}`),
+                  h(
+                    'span',
+                    { 'data-hoff-meta': '' },
+                    `${c.nodes.length} 棒 · 最近 ${fmtAt(c.updatedAt)}` +
+                      (c.compact?.window ? ` · 窗口 ${fmtWindow(c.compact.window)}` : ''),
+                  ),
                   h(
                     'div',
                     { 'data-hoff-headnote': '', onClick: (e) => e.stopPropagation(), onMouseDown: (e) => e.stopPropagation() },
@@ -410,7 +423,9 @@ window.__ModuleLoader__.load({
                   ? null
                   : h(ChainThresholds, {
                       chain: c,
-                      windowTokens: data?.compact?.window || data?.defaults?.window,
+                      // 1.6.2：分母按**这条链自己的窗口**算。以前一律用当前会话的窗口，
+                      // 于是在 1M 的会话里看 512k 那条链，50% 会被算成 52 万而不是 26 万。
+                      windowTokens: c.compact?.window || data?.compact?.window || data?.defaults?.window,
                       defaults: data?.defaults,
                       presets: data?.presets || [],
                       onSave: saveThresholds,

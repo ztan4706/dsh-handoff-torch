@@ -989,6 +989,69 @@ test('每条链的阈值：接口存盘 / 读回 / 校验 / 恢复默认；顺�
   assert.equal(nodeB.titleFrom, 'demo-chain', '第二次刷新不该把曾用名清掉')
 })
 
+test('接班那一棒的落名不算「改名」（1.6.2）', async () => {
+  const home = seededHome({
+    a: { title: 'demo-chain', lastPct: 70, handoff: { to: 'b', at: '2026-12-01T10:00:00.000Z', pct: 70 } },
+    b: { title: 'demo-chain', lastPct: 10 },
+  })
+  // 把 b 标成「torch 起的接班，还没落名」
+  const statePath = path.join(home, 'storages', 'dsh-torch', 'state.json')
+  const st = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+  st.spawned = { b: { at: new Date().toISOString(), t: Date.now(), renamed: false } }
+  fs.writeFileSync(statePath, JSON.stringify(st, null, 2))
+
+  process.env.DSH_HOME = home
+  const ws = fakeWebServer()
+  seq += 1
+  const mod = await import('../index.js?smoke=' + seq)
+  mod.apply(fakeContext({ pressure: 1000, webServer: ws }).ctx, { dryRun: true })
+  const route = ws.routes[0]
+  const mkRes = () => ({ code: null, body: '', writeHead(c) { this.code = c }, end(t) { this.body = t } })
+  const fakeReq = (method, url) => ({ method, url, async *[Symbol.asyncIterator]() {} })
+  const getChains = async () => {
+    const res = mkRes()
+    await route.handler(fakeReq('GET', '/api/dsh-torch/chains'), res)
+    return JSON.parse(res.body)
+  }
+
+  await getChains() // 第一次读到旧名字，记进 titles
+  const pcDir = path.join(home, 'storages', 'session_projcache', 'sessions')
+  fs.mkdirSync(pcDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(pcDir, 'session-b.json'),
+    JSON.stringify({ record: { rows: { title: { val: '创造模式阿饱' } } } }),
+  )
+  const data = await getChains()
+  const nodeB = data.chains.find((c) => c.id === 'a').nodes.find((n) => n.sessionId === 'b')
+  assert.equal(nodeB.title, '创造模式阿饱')
+  assert.equal(nodeB.titleFrom || '', '', '接班落名不该被记成曾用名')
+})
+
+test('链路卡的窗口：按这条链自己的窗口算（1.6.2）', async () => {
+  const home = seededHome({
+    a: { title: 'demo-chain', lastPct: 50, handoff: { to: 'b', at: '2026-12-01T10:00:00.000Z', pct: 50 } },
+    b: { title: 'demo-chain', lastPct: 10 },
+  })
+  const pcDir = path.join(home, 'storages', 'session_projcache', 'sessions')
+  fs.mkdirSync(pcDir, { recursive: true })
+  // 这条链的会话在 512k 窗口里
+  fs.writeFileSync(
+    path.join(pcDir, 'session-a.json'),
+    JSON.stringify({ record: { rows: { contextPressure: { val: { contextWindow: 524288 } } } } }),
+  )
+
+  process.env.DSH_HOME = home
+  const ws = fakeWebServer()
+  seq += 1
+  const mod = await import('../index.js?smoke=' + seq)
+  mod.apply(fakeContext({ pressure: 1_000_000, webServer: ws }).ctx, { dryRun: true })
+  const route = ws.routes[0]
+  const res = { code: null, body: '', writeHead(c) { this.code = c }, end(t) { this.body = t } }
+  await route.handler({ method: 'GET', url: '/api/dsh-torch/chains', async *[Symbol.asyncIterator]() {} }, res)
+  const chain = JSON.parse(res.body).chains.find((c) => c.id === 'a')
+  assert.equal(chain.compact?.window, 524288, '链路卡要带自己的窗口，别用看的人那格的')
+})
+
 test('每条链的阈值：收尾判定用这条链自己的线，不用全局的', async () => {
   const home = seededHome(CHAIN_SESSIONS)
   const statePath = path.join(home, 'storages', 'dsh-torch', 'state.json')

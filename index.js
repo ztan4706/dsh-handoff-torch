@@ -265,6 +265,10 @@ export function apply(ctx, config = {}) {
   if (!state.chainSettings || typeof state.chainSettings !== 'object') state.chainSettings = {}
   // 1.0.1：等这一轮结束后再归档的名单：{ [oldSessionId]: { to, at, docPath, deadline } }
   if (!state.pendingArchives || typeof state.pendingArchives !== 'object') state.pendingArchives = {}
+  // 1.6.2：哪些会话是 torch 自己起的接班（{ [id]: { at, t, renamed } }）。
+  // 它们接手后会把名字补成源会话的标题——那是交接的一部分，不算「用户改名」，
+  // 不该在链路里留一条改名记录（2026-12-11 房东点出来的）。
+  if (!state.spawned || typeof state.spawned !== 'object') state.spawned = {}
   // 分母统一成物理窗口：读到 contextWindow 之前先记最近一次的值，
   // 状态栏投影没有 agent 可问，只能吃这个缓存。
   let lastWindowTokens = 0
@@ -983,6 +987,31 @@ export function apply(ctx, config = {}) {
    * 占位名（新会话 / New chat）不算曾用名，免得每条链都顶一串噪音。
    */
   const TITLE_PLACEHOLDERS = /^(新会话|新对话|未命名|untitled|new chat|new session)$/i
+
+  const SPAWNED_SETTLE_MS = 30 * 60_000 // 接班后半小时内改名，算交接自带的
+  const SPAWNED_TTL_MS = 3 * 86_400_000
+
+  /** 记下「这一棒是 torch 起的」：它接手时的第一次改名由系统自动触发，不算用户改名。 */
+  function markSpawned(sessionId) {
+    const id = String(sessionId || '')
+    if (!id) return
+    const t = Date.now()
+    state.spawned[id] = { at: iso(), t, renamed: false }
+    for (const [k, v] of Object.entries(state.spawned)) {
+      if (!v || t - Number(v.t || 0) > SPAWNED_TTL_MS) delete state.spawned[k]
+    }
+    persist()
+  }
+
+  /** 这一棒是不是「刚被 torch 起出来的、名字还没落定的那个」——是就吃掉这次改名。 */
+  function consumeSpawnRename(sessionId) {
+    const rec = state.spawned?.[String(sessionId || '')]
+    if (!rec || rec.renamed) return false
+    if (Date.now() - Number(rec.t || 0) > SPAWNED_SETTLE_MS) return false
+    rec.renamed = true
+    return true
+  }
+
   function trackTitles(chains = []) {
     if (!state.titles || typeof state.titles !== 'object' || Array.isArray(state.titles)) state.titles = {}
     let dirty = false
@@ -999,10 +1028,18 @@ export function apply(ctx, config = {}) {
         }
         const prev = String(rec.current || '').trim()
         if (prev && prev !== title) {
-          rec.previous = prev
-          rec.current = title
-          rec.changedAt = iso()
-          dirty = true
+          // 1.6.2：接班那一棒落名（新会话 → 源会话的标题）是交接自带的，不记「曾用名」。
+          if (consumeSpawnRename(id)) {
+            rec.current = title
+            rec.previous = ''
+            rec.changedAt = iso()
+            dirty = true
+          } else {
+            rec.previous = prev
+            rec.current = title
+            rec.changedAt = iso()
+            dirty = true
+          }
         } else if (!prev) {
           rec.current = title
           dirty = true
@@ -1519,6 +1556,8 @@ export function apply(ctx, config = {}) {
       // 起完（或失败）立刻把默认模型还原：这一闸是全局的，不能一直按着。
       await restoreModelPin()
     }
+    // 1.6.2：记下这一棒是 torch 起的——它接手时会把名字补上，那次改名不该算「用户改名」。
+    if (newId) markSpawned(newId)
 
     // 1.2.0：forcePermission 只对房主房间生效。替别人的房间放宽权限，方向不对——
     // 路人继承源会话的权限，想跨房间强开要显式配 forcePermissionAllRooms。
@@ -1879,9 +1918,12 @@ export function apply(ctx, config = {}) {
       if (!service?.rename) throw new Error('session_rename: the sessionTitle service is unavailable')
       const title = String(args.title ?? '').trim()
       if (!title) throw new Error('session_rename: title must not be empty')
+      const sid = String(session.id ?? '')
       const snapshot = service.rename(session, title)
-      event({ kind: 'tool-rename', sessionId: String(session.id ?? ''), title })
-      return { ok: true, session: String(session.id ?? ''), title: snapshot?.title ?? title }
+      // 1.6.2：接班那一棒的落名是交接自带的，不进链路账本。
+      if (consumeSpawnRename(sid)) persist()
+      else event({ kind: 'tool-rename', sessionId: sid, title })
+      return { ok: true, session: sid, title: snapshot?.title ?? title }
     },
   })
 
