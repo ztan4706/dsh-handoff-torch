@@ -25,6 +25,8 @@ import {
 import { inspectExistingTool } from './lib/tool-gate.js'
 import { buildChains, positionInChain, relinkHandoff } from './lib/chains.js'
 import { bucketFor, docDirFor } from './lib/rooms.js'
+// 1.7.0（CAPA-006）：coupling 生命周期判定——重载不是卸载
+import { COUPLE_DEFAULTS, decideRestore, lineLabel, newInstanceId, normalizeLevel } from './lib/couple.js'
 
 // 状态栏那个「handoff xx%」：把一个投影（wire.view）送到浏览器，客户端直接读，不自己折事件。
 // 口径：只认 provider 在 assistant/message 里报的 usage.inputTokens（= 上一次请求的 prompt 大小），
@@ -156,6 +158,9 @@ export function apply(ctx, config = {}) {
     hardPercent: Number(config.hardPercent) > 0 ? Number(config.hardPercent) : DEFAULTS.hardPercent,
     dryRun: config.dryRun === true,
     cooldownSeconds: Number(config.cooldownSeconds) >= 0 ? Number(config.cooldownSeconds) : 300,
+    // 1.7.0（CAPA-006）：还原 peer 的 handoff 之前等多久再判「重载还是卸载」。
+    // 默认 5000——NAS 实测「旧 cleanup → 新实例写 marker」的最坏间隔 2.6s，2000 会抢跑。
+    restoreGraceMs: Number(config.restoreGraceMs) > 0 ? Number(config.restoreGraceMs) : COUPLE_DEFAULTS.restoreGraceMs,
     handoffDir: String(config.handoffDir || '').trim(),
     // 强制权限：接班会话一律用这个 preset（空 = 跟旧会话走）。
     // 为什么需要：新会话由 schedule 拉起，第一轮可能在我们拷权限之前就跑起来了，
@@ -518,6 +523,11 @@ export function apply(ctx, config = {}) {
   let couplingTouched = false
   // 1.5.4：记住我们改之前 peer 自己的值，卸载时还原它，而不是一律写 auto。
   let peerPrevHandoff
+  // 1.7.0（CAPA-006）：本实例 id 与宽限期。判据必须是 id——重载窗口只有几十毫秒，时间戳会撞。
+  const COUPLE_INSTANCE_ID = newInstanceId()
+  const restoreGraceMs = Number(cfg.restoreGraceMs) > 0
+    ? Number(cfg.restoreGraceMs)
+    : COUPLE_DEFAULTS.restoreGraceMs
 
   function peerToolPresent() {
     try {
@@ -576,16 +586,93 @@ export function apply(ctx, config = {}) {
     return true
   }
 
-  /** 卸载时把 peer 的 handoff 还原；期间被人改过就不抢。 */
-  function restorePeerHandoff() {
-    try {
-      const cur = JSON.parse(fs.readFileSync(PEER_SETTINGS, 'utf8'))
-      if (String(cur?.handoff || '') !== 'off') return
-    } catch {
-      return
+  /**
+   * 1.7.0（CAPA-006）：启动即认领。
+   * 上一个实例要是被「重载」拆掉的，它会留一笔 pendingRestore；这里立刻清掉并把本实例 id 写进 state。
+   * 宽限期只是兜底——常见竞态在这一步就关掉了（问鲸 2026-12-13 复核第 3 条）。
+   */
+  function claimCoupling() {
+    if (!state.coupling || typeof state.coupling !== 'object') state.coupling = {}
+    const pending = state.coupling.pendingRestore
+    state.coupling.instanceId = COUPLE_INSTANCE_ID
+    state.coupling.startedAt = Date.now()
+    delete state.coupling.pendingRestore
+    persist()
+    if (pending) {
+      event({
+        kind: 'reload-claimed',
+        phase: 'startup',
+        instanceId: COUPLE_INSTANCE_ID,
+        prevInstanceId: String(pending.instanceId || ''),
+      })
     }
-    writePeerHandoff(peerPrevHandoff || 'auto')
-    coupling.peerHandoff = peerPrevHandoff || 'auto'
+    return Boolean(pending)
+  }
+
+  /**
+   * 1.7.0（CAPA-006）：cleanup 之后的还原决策。
+   * 不当场还原：先记一笔 pendingRestore，过 restoreGraceMs 再看 state 里的实例还是不是自己。
+   *   有更新的实例 → 重载，什么都不做（留 `reload-claimed`）；
+   *   还是自己   → 真卸载，还原 peer 的 handoff 并留 `peer-uncoupled`。
+   */
+  function scheduleRestore() {
+    const restoreTo = peerPrevHandoff || 'auto'
+    // 读-改-写：只动 pendingRestore 这一个键。
+    // 别整份 state 回写——cleanup 往往晚于新实例启动，整份写会把新实例的 instanceId 盖掉，
+    // 于是宽限期读到「还是我」，重载就被误判成卸载（第一版就是这么错的）。
+    try {
+      const disk = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) || {}
+      if (!disk.coupling || typeof disk.coupling !== 'object') disk.coupling = {}
+      disk.coupling.pendingRestore = { instanceId: COUPLE_INSTANCE_ID, at: Date.now(), restoreTo }
+      withStateLock(() => writeJsonAtomic(STATE_FILE, disk))
+    } catch (err) {
+      warn('记「待还原」失败：' + err.message)
+    }
+    setTimeout(() => {
+      let disk = {}
+      try {
+        disk = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) || {}
+      } catch {
+        disk = {}
+      }
+      const stateInstanceId = String(disk?.coupling?.instanceId || '')
+      const { action, reason } = decideRestore({
+        myInstanceId: COUPLE_INSTANCE_ID,
+        stateInstanceId,
+        // 走到这里就说明「刚才确实有一笔要还原的事」——不靠磁盘上的 marker 来确认。
+        // marker 只是留给「下一个实例认领」看的；它写失败（只读盘/锁住）不该让还原整个跳过。
+        hasPending: true,
+      })
+      if (action === 'claim') {
+        event({ kind: 'reload-claimed', phase: 'grace', instanceId: stateInstanceId, prevInstanceId: COUPLE_INSTANCE_ID })
+        return
+      }
+      if (action !== 'restore') {
+        event({ kind: 'reload-claimed', phase: 'no-pending', instanceId: stateInstanceId })
+        return
+      }
+      // 真卸载：期间要是有人把 peer 的 handoff 改回非 off，就不抢（既有口径，保留）
+      try {
+        const cur = JSON.parse(fs.readFileSync(PEER_SETTINGS, 'utf8'))
+        if (String(cur?.handoff || '') === 'off') {
+          writePeerHandoff(restoreTo)
+          coupling.peerHandoff = restoreTo
+        }
+      } catch (err) {
+        warn('还原 peer 的 handoff 失败：' + err.message)
+      }
+      event({ kind: 'peer-uncoupled', restoredTo: restoreTo, reason })
+      // 清掉 marker（重读再写，别拿旧快照盖别人写的东西）
+      try {
+        const again = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) || {}
+        if (again?.coupling) {
+          delete again.coupling.pendingRestore
+          withStateLock(() => writeJsonAtomic(STATE_FILE, again))
+        }
+      } catch {
+        /* 留残余不影响正确性：下次启动会 claim 掉 */
+      }
+    }, restoreGraceMs)
   }
 
   // 加载顺序会骗人：peer 插件可能比本插件晚挂上，
@@ -1091,6 +1178,15 @@ export function apply(ctx, config = {}) {
   }
 
   /**
+   * 1.7.0（CAPA-006）：把分母写成给人看的口径。十进制（与 dsh-peer 0.8.0 一致）——
+   * 按 1024 分会把 500000 写成 488k，读的人当 48.8 万。
+   */
+  function basisOf(pressure) {
+    const w = Number(windowNow(pressure)) || 0
+    return w > 0 ? `窗口 ${Math.round(w / 1000)}k` : ''
+  }
+
+  /**
    * DSH 自动压缩线 = min(窗口 × 0.8, (窗口 − 预留输出) − headroom)。
    * 默认路由（deepseek-flash）：min(838,860, 792,576 − 65,536) = 727,040（69.3%）。
    * 这些数是 dsh-compaction-basic 的默认值；profile 没改过它，所以按默认算并标明口径。
@@ -1487,7 +1583,9 @@ export function apply(ctx, config = {}) {
 
     event({
       kind: 'handoff',
-      level: 'hard',
+      // 1.7.0（CAPA-006）：别拿 hard 兜底——不知道就写 unknown，账上不许假装
+      level: normalizeLevel(opts.level),
+      basis: String(opts.basis || ''),
       sessionId,
       title,
       pct,
@@ -1497,7 +1595,7 @@ export function apply(ctx, config = {}) {
       docPath,
       cwd,
       scope: room.scope,
-      steps: planSteps('hard', { autoStart: cfg.autoStart, dryRun }),
+      steps: planSteps(normalizeLevel(opts.level) === 'hard' ? 'hard' : 'warn', { autoStart: cfg.autoStart, dryRun }),
       dryRun,
     })
 
@@ -1525,6 +1623,10 @@ export function apply(ctx, config = {}) {
       sessionId,
       title,
       pct,
+      // 1.7.0（CAPA-006）：说清哪条线、什么口径——拿不到就让它走「没读到」那一案
+      level: normalizeLevel(opts.level),
+      basis: opts.basis || '',
+      warnPercent: Number(opts.thresholds?.warnPercent) || cfg.warnPercent,
       hardPercent: Number(opts.thresholds?.hardPercent) || cfg.hardPercent,
       readHint: room.readHint,
       archiveOld: config.archiveOld !== false,
@@ -1842,10 +1944,15 @@ export function apply(ctx, config = {}) {
       persist()
       let out
       try {
-        out = await runHandoff(agent, pressure, pct, `到线 ${pct}%（硬线 ${thresholds.hardPercent}%）`, '', {
-          thresholds,
-          autoStart: cfg.autoStart,
-        })
+        const basis = basisOf(pressure)
+        out = await runHandoff(
+          agent,
+          pressure,
+          pct,
+          `到硬线 ${pct}%（${basis ? `${basis}，` : ''}硬线 ${thresholds.hardPercent}%）`,
+          '',
+          { thresholds, autoStart: cfg.autoStart, level: 'hard', basis },
+        )
       } catch (err) {
         if (!cfg.dryRun) {
           delete row.handedAt
@@ -2535,15 +2642,21 @@ export function apply(ctx, config = {}) {
 
   // 装进来就耦合一次；卸载时把 peer 的 handoff 放回 auto（别让「关插件」变成「没人交接」）。
   const couple = () => {
+    // 1.7.0（CAPA-006）：先认领（清掉上一个实例留下的 pendingRestore），再耦合。
+    try {
+      claimCoupling()
+    } catch (err) {
+      warn('认领 coupling 失败：' + err.message)
+    }
     const found = coupleWithPeer()
     if (!found) retryCouple()
     return () => {
       clearCoupleTimers()
       if (!couplingTouched) return
       try {
-        restorePeerHandoff()
+        scheduleRestore()
       } catch (err) {
-        warn('还原 peer 的 handoff 失败：' + err.message)
+        warn('排「待还原」失败：' + err.message)
       }
     }
   }

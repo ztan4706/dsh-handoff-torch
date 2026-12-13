@@ -82,13 +82,33 @@ test('接班 prompt 的本地化钩子：readHint / registryPath 由配置注入
     sessionId: 's-old',
     title: 'demo',
     pct: 55,
+    level: 'hard',
+    basis: '窗口 1049k',
     readHint: '读 AGENTS.md 的启动三样',
     registryPath: 'docs/sessions.md',
     hardPercent: 55,
   })
   assert.match(p, /读 AGENTS\.md 的启动三样/)
   assert.match(p, /docs\/sessions\.md/)
+  assert.match(p, /到硬线了/)
   assert.match(p, /硬线 55%/)
+  assert.match(p, /窗口 1049k/, '1.7.0：口径要写出来')
+})
+
+test('1.7.0：接班 prompt 说清哪条线、什么口径；不知道就说不知道', () => {
+  const hard = buildSuccessorPrompt({ sessionId: 's', title: 't', pct: 51.2, level: 'hard', basis: '窗口 1049k', hardPercent: 55 })
+  assert.match(hard, /到硬线了（51\.2%，窗口 1049k，硬线 55%）/)
+
+  const warn = buildSuccessorPrompt({ sessionId: 's', title: 't', pct: 51.2, level: 'warn', basis: '窗口 1049k', warnPercent: 50 })
+  assert.match(warn, /到动笔线了（51\.2%，窗口 1049k，动笔线 50%）/)
+
+  const unknown = buildSuccessorPrompt({ sessionId: 's', title: 't', pct: 51.2, basis: '窗口 1049k' })
+  assert.match(unknown, /不是到线触发的/, '手动交接不许冒充「到线」')
+  assert.doesNotMatch(unknown, /到硬线了|到动笔线了/)
+
+  const noPct = buildSuccessorPrompt({ sessionId: 's', title: 't' })
+  assert.match(noPct, /没读到阈值与百分比/, '拿不到数就直说拿不到')
+  assert.doesNotMatch(noPct, /到阈值线了|到硬线了|到动笔线了/)
 })
 
 test('planSteps 说得清「这一档会发生什么」', () => {

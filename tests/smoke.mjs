@@ -119,7 +119,8 @@ function fakeAgent(id = 'session-old', cwd = '/workspace/demo', model = null) {
 let seq = 0
 /** 每个用例一份独立的 DSH_HOME，免得状态串台。 */
 async function load(config, opts = {}) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-torch-home-'))
+  // opts.home：同一个 home 再加载一次＝模拟「profile 重载」（1.7.0 的重载/卸载判据要用）
+  const home = opts.home || fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-torch-home-'))
   process.env.DSH_HOME = home
   if (opts.seedState) {
     const store = path.join(home, 'storages', 'dsh-torch')
@@ -516,11 +517,33 @@ test('本机没 peer：不碰它的设置', async () => {
 })
 
 test('卸载 handoff 时把 peer 的 handoff 放回 auto（别让关插件变成没人交接）', async () => {
-  const { cleanups } = await load({ dryRun: true }, { pressure: 141_397, existing: { peer_inbox: { name: 'peer_inbox' } } })
+  // 1.7.0：还原走宽限期——测试里调到 60ms 才不用等 5 秒
+  const { cleanups } = await load({ dryRun: true, restoreGraceMs: 60 }, { pressure: 141_397, existing: { peer_inbox: { name: 'peer_inbox' } } })
   const f = path.join(process.env.DSH_HOME, 'storages', 'dsh-peer', 'settings.json')
   assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).handoff, 'off')
   for (const d of cleanups.reverse()) await d()
+  await new Promise((r) => setTimeout(r, 200))
   assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).handoff, 'auto')
+})
+
+test('1.7.0（CAPA-006）：profile 重载不还原 peer 的 handoff', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-torch-reload-'))
+  const opts = { pressure: 141_397, existing: { peer_inbox: { name: 'peer_inbox' } }, home }
+  const a = await load({ dryRun: true, restoreGraceMs: 60 }, opts)
+  const f = path.join(home, 'storages', 'dsh-peer', 'settings.json')
+  assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).handoff, 'off')
+
+  // 新实例起来＝重载：它会认领 coupling，把上一个实例的 pendingRestore 清掉
+  await load({ dryRun: true, restoreGraceMs: 60 }, opts)
+
+  // 旧实例的 cleanup 迟到（宿主重载时就是这样：cleanup 在途，新实例已挂上）
+  for (const d of a.cleanups.reverse()) await d()
+  await new Promise((r) => setTimeout(r, 200))
+  assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).handoff, 'off', '重载不是卸载，不许还原')
+
+  const ev = fs.readFileSync(path.join(home, 'storages', 'dsh-torch', 'events.jsonl'), 'utf8')
+  assert.match(ev, /reload-claimed/, '重载要留痕（谁认领了）')
+  assert.doesNotMatch(ev, /peer-uncoupled/, '重载不该出现「已还原」事件')
 })
 
 test('加载时 peer 还没挂上：收尾时补检测一次（加载顺序坑）', async () => {
