@@ -1188,6 +1188,12 @@ test('预设：projcache（实时）优先于 header（建会话时的旧值）'
 
   const ev = fs.readFileSync(path.join(home, 'storages', 'dsh-torch', 'events.jsonl'), 'utf8')
   assert.match(ev, /"kind":"preset-check"/)
+  // 1.7.0（CAPA-006）：交接事件不许再拿 hard 兜底。
+  // 这一条是**手动 handoff_now**（不是到线自动起的），所以 level 必须是 unknown —— 账上不许假装是硬线。
+  const handoffEv = ev.split('\n').filter((l) => l.includes('"kind":"handoff"')).pop() || ''
+  if (handoffEv) {
+    assert.match(handoffEv, /"level":"unknown"/, '手动交接的事件 level 要写 unknown，不许兜底成 hard')
+  }
 })
 
 test('撞棒闸：刚往手工交接目录写过东西的会话，handoff_now 要 force 才肯再起一棒', async () => {
