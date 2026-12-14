@@ -874,6 +874,8 @@ window.__ModuleLoader__.load({
               if (at <= seen) continue
               if (Date.now() - at > 60000) continue
               if (!focus.id || it.from !== focus.id || !it.to) continue
+              // 约定（问鲸 2604 备考 1）：对话页时 layout.panelInfo.activePanelId 为 null 或 'conversation'；
+              // 设置/插件页是各自的 panel id。宿主哪天改这套面板结构，这里第一个断。
               const layout = ctx.get?.('layout')
               const panel = layout?.panelInfo?.getSnapshot?.()?.activePanelId
               if (panel !== null && panel !== undefined && panel !== 'conversation') continue
