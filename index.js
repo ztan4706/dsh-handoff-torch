@@ -1428,6 +1428,9 @@ export function apply(ctx, config = {}) {
         const tgt = t?.target
         if (!tgt || tgt.kind !== 'session' || String(tgt.sessionId) !== String(fromId)) continue
         if (t.status === 'ended') continue
+        // 1.8.0（CAPA-008）：定在很久以后的一次性任务（peer 的 2200 年占位）改指了也不会响，
+        // 但每条 edit 都会给新会话投一条 [SCHEDULE CHANGE]。不搬它，通知风暴就没了。
+        if (isInertSchedule(t)) continue
         try {
           await ctx.schedule.edit({
             id: t.id,
@@ -1444,6 +1447,13 @@ export function apply(ctx, config = {}) {
     }
     if (moved) event({ kind: 'retarget', from: fromId, to: toId, moved })
     return moved
+  }
+
+  /** 「有生之年不会响」的一次性任务：kind=at 且还在一年以外。rrule 照搬（周期任务真的会悬空）。 */
+  function isInertSchedule(t) {
+    if (!t || t.kind !== 'at') return false
+    const at = Date.parse(String(t.scheduledAt || t.timing?.at || ''))
+    return Number.isFinite(at) && at - Date.now() > 365 * 24 * 60 * 60 * 1000
   }
 
   // 1.6.1：交接模型决议。固定钉（cfg.model）优先；否则继承源会话此刻实际用的模型
@@ -2448,6 +2458,15 @@ export function apply(ctx, config = {}) {
           ...(presetError ? { presetsError: presetError } : {}),
           ...chainsNow(url.searchParams.get('sessionId') || ''),
         })
+      }
+      // 1.8.0：客户端拿「最近谁归档去了哪个会话」，决定要不要把对话焦点递过去。
+      // 只读、只有内存里的最近事件，不碰磁盘；没有事件就是空数组。
+      if (method === 'GET' && p === '/focus') {
+        const items = recent
+          .filter((r) => r && r.kind === 'archived' && r.to)
+          .slice(-10)
+          .map((r) => ({ from: String(r.sessionId || ''), to: String(r.to || ''), at: r.at }))
+        return sendJson(res, 200, { ok: true, items })
       }
       // 备注：{ chainId, text }，空文本等于删掉这条。备注属于「链」，不属于单个会话。
       if (method === 'POST' && p === '/note') {

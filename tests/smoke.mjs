@@ -6,7 +6,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-function fakeContext({ pressure, permission = 'danger-full-access', noController = false, existing = {}, webServer = null } = {}) {
+function fakeContext({
+  pressure,
+  permission = 'danger-full-access',
+  noController = false,
+  existing = {},
+  webServer = null,
+  scheduleItems = [],
+} = {}) {
   const handlers = {}
   const calls = { schedule: [], registered: [], defs: [], archived: [], archivedVia: [], renamed: [], permissions: [], modelSaves: [] }
   // 全局默认模型：真实宿主里 `agentDefaultModel.saveSelection` 会写 profile 配置。
@@ -72,6 +79,9 @@ function fakeContext({ pressure, permission = 'danger-full-access', noController
     },
     workingDirectory: { get: () => '/workspace/demo' },
     schedule: {
+      async list() {
+        return scheduleItems
+      },
       async create(req) {
         calls.schedule.push({ op: 'create', req })
         if (req?.target?.kind === 'new_once') live.push({ id: 'session-new' })
@@ -1406,4 +1416,37 @@ test('接班预设：本次调用的 preset 只影响这一棒', async () => {
   await def2.execute({ force: true }, { agent: fakeAgent('session-old') })
   const create2 = second.calls.schedule.find((c) => c.op === 'create' && c.req?.target?.kind === 'new_once')
   assert.equal(create2.req.target.create.agentPreset, 'cordis')
+})
+
+test('交接改指：跳过一年以外的一次性任务，周期任务与近任务照搬（CAPA-008 / 1.8.0）', async () => {
+  const far = new Date(Date.now() + 500 * 24 * 60 * 60 * 1000).toISOString()
+  const soon = new Date(Date.now() + 60 * 60 * 1000).toISOString()
+  const items = [
+    { id: 't-far', kind: 'at', scheduledAt: far, status: 'active', target: { kind: 'session', sessionId: 'session-old' } },
+    { id: 't-rrule', kind: 'rrule', status: 'active', target: { kind: 'session', sessionId: 'session-old' } },
+    { id: 't-soon', kind: 'at', scheduledAt: soon, status: 'active', target: { kind: 'session', sessionId: 'session-old' } },
+    { id: 't-other', kind: 'at', scheduledAt: soon, status: 'active', target: { kind: 'session', sessionId: 'session-other' } },
+    { id: 't-ended', kind: 'at', scheduledAt: soon, status: 'ended', target: { kind: 'session', sessionId: 'session-old' } },
+  ]
+  const { calls } = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000, scheduleItems: items })
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  await def.execute({ force: true }, { agent: fakeAgent('session-old') })
+  const moved = calls.schedule
+    .filter((c) => c.op === 'edit' && c.req?.action === 'update' && c.req?.patch?.target?.sessionId === 'session-new')
+    .map((c) => c.req.id)
+    .sort()
+  assert.deepEqual(moved, ['t-rrule', 't-soon'], '只搬会响的：rrule 与一年以内的 at；2200 年占位与别人的任务不动')
+})
+
+test('归档焦点接口：没有归档事件时返回空数组（1.8.0）', async () => {
+  const ws = fakeWebServer()
+  const { mod } = await load({}, { pressure: 1000, webServer: ws })
+  const route = ws.routes[0]
+  const res = { code: null, body: '', writeHead(c) { this.code = c }, end(t) { this.body = t } }
+  await route.handler({ method: 'GET', url: '/api/dsh-torch/focus', async *[Symbol.asyncIterator]() {} }, res)
+  assert.equal(res.code, 200)
+  const body = JSON.parse(res.body)
+  assert.equal(body.ok, true)
+  assert.deepEqual(body.items, [])
+  assert.ok(mod)
 })

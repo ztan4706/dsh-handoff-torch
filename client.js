@@ -27,6 +27,28 @@ window.__ModuleLoader__.load({
     const jget = (p) => jfetch(p)
     const jpost = (p, body) => jfetch(p, { method: 'POST', body: JSON.stringify(body || {}) })
 
+    // 归档后把对话焦点递给接班会话（1.8.0 / CHG-TORCH-2604）。
+    // 只有「正在看旧会话」的那一端才跳：别的端不跳，人停在别的面板也不跳。
+    const FOCUS_GRACE_MS = 4000
+    const FOCUS_POLL_MS = 1200
+    const focus = { id: '', timer: null }
+    const markFocus = (id) => {
+      if (!id) return
+      focus.id = id
+      if (focus.timer) {
+        clearTimeout(focus.timer)
+        focus.timer = null
+      }
+    }
+    const releaseFocus = (id) => {
+      if (focus.id !== id) return
+      if (focus.timer) clearTimeout(focus.timer)
+      // 归档那一瞬间会先卸挂再回默认页，立刻清空就判不到「人在旧会话上」了。
+      focus.timer = setTimeout(() => {
+        if (focus.id === id) focus.id = ''
+      }, FOCUS_GRACE_MS)
+    }
+
     // 竖排时间线：在役在最上面，往下越来越旧。
     // 横排到十几棒就得左右拖，几十棒时一条线拖出去几屏；竖排跟聊天记录一样往下滚。
     const CSS = `
@@ -162,6 +184,12 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------ 状态栏角标
     function HandoffPercent(props) {
+      const sid = typeof props.sessionId === 'string' ? props.sessionId : ''
+      React.useEffect(() => {
+        if (!sid) return undefined
+        markFocus(sid)
+        return () => releaseFocus(sid)
+      }, [sid])
       let view
       try {
         view = typeof props.useProjection === 'function' ? props.useProjection('handoff') : undefined
@@ -814,8 +842,58 @@ window.__ModuleLoader__.load({
         }
 
         ctx.slots.inject('conversation.composer.dock', () =>
-          ctx.slots.register({ name: 'conversation.composer.dock', id: 'handoff', order: 2 }, HandoffPercent),
+          ctx.slots.register(
+            {
+              name: 'conversation.composer.dock',
+              id: 'handoff',
+              order: 2,
+              inject: (sessionId) => ({ sessionId }),
+            },
+            HandoffPercent,
+          ),
         )
+
+        // 1.8.0：交接归档后，如果人正看着旧会话，就把对话焦点切到新会话（房东 12-14）。
+        // 焦点不在旧会话、人在面板页、标签页在后台——一律不动。
+        const followArchived = () => {
+          let seen = Date.now()
+          const tick = async () => {
+            if (typeof document !== 'undefined' && document.hidden) return
+            let data
+            try {
+              data = await jget('/focus')
+            } catch {
+              return
+            }
+            const items = Array.isArray(data && data.items) ? data.items : []
+            let newest = seen
+            for (const it of items) {
+              const at = Date.parse(String((it && it.at) || ''))
+              if (!Number.isFinite(at)) continue
+              if (at > newest) newest = at
+              if (at <= seen) continue
+              if (Date.now() - at > 60000) continue
+              if (!focus.id || it.from !== focus.id || !it.to) continue
+              const layout = ctx.get?.('layout')
+              const panel = layout?.panelInfo?.getSnapshot?.()?.activePanelId
+              if (panel !== null && panel !== undefined && panel !== 'conversation') continue
+              try {
+                openSession(it.to)
+              } catch {
+                /* 跳不过去就不跳，别把交接本体带坏 */
+              }
+              break
+            }
+            seen = newest
+          }
+          const timer = setInterval(() => {
+            void tick()
+          }, FOCUS_POLL_MS)
+          if (typeof ctx.effect === 'function') {
+            ctx.effect(() => () => clearInterval(timer), 'dsh-torch: 归档焦点')
+          }
+        }
+        followArchived()
 
         ctx.slots.inject('conversation.view', () =>
           ctx.slots.register(
