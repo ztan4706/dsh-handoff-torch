@@ -1164,6 +1164,7 @@ export function apply(ctx, config = {}) {
   // 现在的顺序：写文档 → 起下一棒 → 拷权限 → **记一笔待归档** →
   // 等旧会话 agent/status 转 idle（或下一次 turn-stopping）→ 再归档（不带 stopActivity）。
   const pendingTimers = new Map()
+  const pendingArchiveFlights = new Map()
   const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
   function pendingOf(sessionId) {
@@ -1234,6 +1235,18 @@ export function apply(ctx, config = {}) {
    */
   async function archivePending(sessionId, opts = {}) {
     const id = String(sessionId || '')
+    const flight = pendingArchiveFlights.get(id)
+    if (flight) return flight
+    const work = archivePendingOnce(id, opts)
+    pendingArchiveFlights.set(id, work)
+    try {
+      return await work
+    } finally {
+      if (pendingArchiveFlights.get(id) === work) pendingArchiveFlights.delete(id)
+    }
+  }
+
+  async function archivePendingOnce(id, opts = {}) {
     const p = pendingOf(id)
     if (!p) return false
     const force = opts.force === true
@@ -1311,8 +1324,10 @@ export function apply(ctx, config = {}) {
           op.phase = 'archived'
           op.archivedAt = iso()
           op.updatedAt = iso()
+          delete op.lastError
+        } else if (op.phase === 'archived') {
+          delete op.lastError
         }
-        delete op.lastError
       }
     })
     invalidateArchivedCache()
@@ -2039,10 +2054,12 @@ export function apply(ctx, config = {}) {
         /* the owner reports its own failure */
       }
       const cur = handoffOpOf(source)
-      if (cur && (cur.phase === 'handed' || cur.phase === 'archived')) {
-        return { ok: true, already: true, to: target, docPath: cur.docPath, presetCheck: cur.presetCheck || null }
+      if (cur && cur.id === opId && (cur.phase === 'handed' || cur.phase === 'archived')) {
+        if (String(cur.to || '') !== target) return { ok: false, stage: 'finalize', code: 'target-mismatch' }
+        return { ok: true, already: true, to: String(cur.to), docPath: cur.docPath, presetCheck: cur.presetCheck || null }
       }
-      return first && first.ok ? first : { ok: false, stage: 'finalize', code: 'in-flight' }
+      if (cur && cur.id === opId && first && first.ok && String(cur.to || '') === target) return first
+      return { ok: false, stage: 'finalize', code: cur && cur.id !== opId ? 'op-missing' : 'in-flight' }
     }
     const work = finalizeConfirmedHandoffOnce(source, target, opId)
     finalizingOps.set(source, work)
@@ -2144,7 +2161,6 @@ export function apply(ctx, config = {}) {
         o.to = target
         o.presetCheck = presetCheck
         o.retarget = retarget
-        delete o.lastError
         if (!d.sessions) d.sessions = {}
         const row = d.sessions[source] || (d.sessions[source] = {})
         row.handedAt = row.handedAt || stamp
@@ -2155,6 +2171,7 @@ export function apply(ctx, config = {}) {
         d.lastHandoffTo = target
         if (retarget.ok) {
           o.phase = archiveWanted ? 'handed' : 'archived'
+          delete o.lastError
           if (archiveWanted) {
             if (!d.pendingArchives) d.pendingArchives = {}
             d.pendingArchives[source] = { to: target, at: stamp, docPath: o.docPath, deadline: now + cfg.pendingTtlMs }

@@ -2155,6 +2155,7 @@ test('1.10.0 CAPA-010 B2：activity 混入 turn → 不升级，仍只 false、�
 test('1.10.0 CAPA-010 B4：受控 true 也失败 → 同次 attempt、如实记错误、不假成功', async () => {
   const fake = await load({ autoStart: false, dryRun: false, settleMs: 5 }, { pressure: 600_000 })
   const flags = []
+  let failStop = true
   const origGet = fake.ctx.get
   fake.ctx.get = (key) => {
     if (key !== 'workspaceController') return origGet(key)
@@ -2167,7 +2168,9 @@ test('1.10.0 CAPA-010 B4：受控 true 也失败 → 同次 attempt、如实记�
           e.details = { sessionId, activity: [{ kind: 'schedule', items: [{ id: 't-far', label: 'peer inbox' }] }] }
           throw e
         }
-        throw new Error('schedule stop failed')
+        if (failStop) throw new Error('schedule stop failed')
+        fake.calls.archived.push(sessionId)
+        fake.calls.archivedVia.push('workspaceController')
       },
     }
   }
@@ -2187,6 +2190,18 @@ test('1.10.0 CAPA-010 B4：受控 true 也失败 → 同次 attempt、如实记�
   assert.equal(failed[0].error, 'schedule stop failed')
   assert.equal(failed[0].escalated, 'schedule-only-idle')
   assert.ok(!eventRows(fake.home).some((e) => e.kind === 'archived'))
+  // 下一次退避重试仍可重走 false → 受控 true，成功后正常销账。
+  failStop = false
+  await pause(1150)
+  assert.deepEqual(flags, [false, true, false, true])
+  assert.deepEqual(fake.calls.archived, ['session-old'])
+  const after = diskState(fake.home)
+  assert.equal(after.pendingArchives?.['session-old'], undefined)
+  assert.equal(after.handoffOps['session-old'].phase, 'archived')
+  assert.equal(after.handoffOps['session-old'].lastError, undefined)
+  const archived = eventRows(fake.home).filter((e) => e.kind === 'archived')
+  assert.equal(archived.length, 1)
+  assert.equal(archived[0].escalated, 'schedule-only-idle')
 })
 
 test('1.10.0 CAPA-010 B2 边界：拒绝回来时会话已转 running → 即使只有 schedule 也不升级', async () => {
@@ -2215,4 +2230,53 @@ test('1.10.0 CAPA-010 B2 边界：拒绝回来时会话已转 running → 即使
   assert.equal(st.pendingArchives['session-old'].attempts, 1)
   const failed = eventRows(fake.home).filter((e) => e.kind === 'archive-failed')
   assert.equal(failed[0].stopActivity, false)
+})
+
+test('1.10.0 CAPA-010 复审 P2-1：归档在途单飞，idle 再次触发不重复升级／不写两条 archived', async () => {
+  const fake = await load({ autoStart: false, dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  let falseCalls = 0
+  let trueCalls = 0
+  let release
+  const gate = new Promise((done) => { release = done })
+  const origGet = fake.ctx.get
+  fake.ctx.get = (key) => {
+    if (key !== 'workspaceController') return origGet(key)
+    return {
+      archiveSession: async ({ sessionId, stopActivity }) => {
+        if (!stopActivity) {
+          falseCalls += 1
+          if (falseCalls === 1) await gate
+          const e = new Error(`cannot archive session '${sessionId}': the session is active (schedule)`)
+          e.name = 'RemoteError'; e.code = 'workspace/session-active'; e.isDSHRemoteError = true
+          e.details = { sessionId, activity: [{ kind: 'schedule', items: [{ id: 't-far', label: 'peer inbox' }] }] }
+          throw e
+        }
+        trueCalls += 1
+        fake.calls.archived.push(sessionId)
+      },
+    }
+  }
+  await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+  fake.handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+  await pause(30)
+  let duringSecond = 0
+  try {
+    assert.equal(falseCalls, 1, '第一个归档调用已在途')
+    fake.handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+    await pause(30)
+    duringSecond = falseCalls
+  } finally {
+    release()
+  }
+  await pause(100)
+  assert.equal(duringSecond, 1, '第二个触发复用同一在途 Promise，不得再调宿主')
+  assert.equal(falseCalls, 1)
+  assert.equal(trueCalls, 1, '受控 true 只能发一次')
+  assert.deepEqual(fake.calls.archived, ['session-old'])
+  const st = diskState(fake.home)
+  assert.equal(st.pendingArchives?.['session-old'], undefined)
+  assert.equal(st.handoffOps['session-old'].phase, 'archived')
+  const archived = eventRows(fake.home).filter((e) => e.kind === 'archived')
+  assert.equal(archived.length, 1, 'archived 事件只写一条')
+  assert.ok(!eventRows(fake.home).some((e) => e.kind === 'archive-failed'))
 })

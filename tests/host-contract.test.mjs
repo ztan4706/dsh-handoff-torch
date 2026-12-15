@@ -54,5 +54,7 @@ test('混合族、空活动、错会话、普通错误、坏 details 一律不�
   assert.equal(isScheduleOnlyRefusal(controllerRefusal(undefined, { details: { sessionId: 'someone-else', activity: [{ kind: 'schedule' }] } }), 'session-old'), false)
   assert.equal(isScheduleOnlyRefusal(new Error("cannot archive session 'session-old': the session is active (schedule)"), 'session-old'), false)
   assert.equal(isScheduleOnlyRefusal({ code: 'workspace/session-active', details: { sessionId: 'session-old' } }, 'session-old'), false)
+  assert.equal(isScheduleOnlyRefusal({ code: 'workspace/session-active', details: { activity: [{ kind: 'schedule' }] } }, 'session-old'), false)
+  assert.equal(isScheduleOnlyRefusal({ name: 'WorkspaceActiveSessionError', activity: [{ kind: 'schedule' }] }, 'session-old'), false)
   assert.equal(isScheduleOnlyRefusal(null, 'session-old'), false)
 })
