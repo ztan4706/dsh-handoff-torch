@@ -200,7 +200,7 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
   等于把委派掐在半路。
 - DSH 压缩线是按 `dsh-compaction-basic` 的默认参数算的展示值；profile 真改过压缩参数时以 DSH 为准。
 - 链路图不另存真相：`state.json` 里的交接边就是唯一来源，删了它历史就没了。
-- **交接到不确定结果时宁可停住（H-05/H-08）**：宿主 schedule 没有幂等键。每个源会话至多派发一次 `run`；结果 pending/抛错/无明确 id 会停 `handoffOps[source].phase='unknown'`，不自动重试、不释放闸门、`force` 也不越过，只精确对账已知 id 并告警。确认接班后才写 `handedAt`/边/待归档；改指失败停在 `retarget-failed`，不归档，恢复后只重试仍指向旧会话的项。普通归档失败只退避重试且 `stopActivity:false`；仅 deadline/显式强制才可强停。
+- **交接到不确定结果时宁可停住（H-05/H-08）**：宿主 schedule 没有幂等键。每个源会话至多派发一次 `run`；结果 pending/抛错/无明确 id 会停 `handoffOps[source].phase='unknown'`，不自动重试、不释放闸门、`force` 也不越过，只精确对账已知 id 并告警。确认接班后才写 `handedAt`/边/待归档；改指失败停在 `retarget-failed`，不归档，恢复后只重试仍指向旧会话的项。**rc.2 契约（1.10.0／CAPA-009、010）**：`schedule.run` 成功可返回无 `code` 的任务条目，按条目形状有限等待后继；普通归档第一次仍 `stopActivity:false`，仅当 rc.2 结构化拒绝明确只有 `schedule` 活动且旧会话已闲时，才允许一次受控 `stopActivity:true`（事件 `escalated:schedule-only-idle`）；混有 turn/subagent/job、运行中或普通错误绝不升级，仍退避重试，deadline／显式强制才可强停。
 - **模型闸只缓解、未根治（H-12）**：宿主创建会话时不能按会话指定模型，本版仍借全局默认。`model-pin.json` 先落 intent 再改默认，确认接班即回读还原；还原失败留 retry/restore-pending；进程死/租约过期由下个实例恢复，当前是第三方值则标 `orphaned` 不覆盖。**崩溃到下次启动恢复之间，新开会话仍可能继承钉值；活锁被占时本轮连建会话都不做（`model-pin-busy`），不是只放弃钉模型。**
 - **peer 耦合（H-09）**：只写 `coupling.peer` 记住原值/原字段是否存在；原本 off 不认领，原本无字段则真卸载删键，不猜 auto。崩溃/强杀或 DSH 未启时卸载后的恢复（H-10，报告定级 P1）**本版未做、延后另单**。
 - **带 roomRoot 但 cwd 缺失/异常**：未知归属 fail-closed，不写房主 handoffDir，也不回退 `storages/handoffs`；只有已知屋外路人能写自己的 `<cwd>/.dsh/handoff`。

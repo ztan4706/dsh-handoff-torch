@@ -1964,3 +1964,255 @@ test('1.9.0 L-02：证据缺失/坏 JSON/hard/错会话/重复都让断言助手
   assert.throws(() => assertHandoffUnknown(txt({ ...good, sessionId: 'someone-else' }), 's-good', '/tmp/x.md'), /恰好一条/)
   assert.throws(() => assertHandoffUnknown(txt(good, good), 's-good', '/tmp/x.md'), /恰好一条/)
 })
+
+// ---------------------------------------------------------------- 1.10.0 / CAPA-009、CAPA-010
+
+function rc2CatalogEntry(id = 'task-rc2', from = 'session-old', to = 'session-rc2') {
+  return {
+    id, kind: 'at', title: 'dsh-torch 接班', status: 'active',
+    target: { kind: 'session', sessionId: to },
+    involvedSessionIds: [from, to],
+    createdAt: '2026-12-15T15:08:44.000Z', updatedAt: '2026-12-15T15:08:45.000Z',
+  }
+}
+
+test('1.10.0 CAPA-009 A1：rc.2 成功条目（无 code）→ handoff_now ok、无假失败、无 lastError', async () => {
+  const fake = await load({ dryRun: false, autoStart: false, settleMs: 5 }, { pressure: 600_000 })
+  fake.ctx.schedule.create = async (req) => {
+    fake.calls.schedule.push({ op: 'create', req })
+    fake.ctx.sessions.list().push({ id: 'session-rc2' })
+    return { id: 'task-rc2', kind: 'at', status: 'active', target: { kind: 'new_once', sessionId: 'session-rc2' } }
+  }
+  let runCalls = 0
+  fake.ctx.schedule.run = async () => { runCalls += 1; return rc2CatalogEntry() }
+  const out = await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  assert.equal(out.to, 'session-rc2')
+  assert.equal(runCalls, 1, '真实成功也不得二次派发')
+  const st = diskState(fake.home)
+  assert.equal(st.handoffOps['session-old'].phase, 'handed')
+  assert.equal(st.handoffOps['session-old'].lastError, undefined)
+  assert.equal(st.sessions['session-old'].handoff.to, 'session-rc2')
+  const kinds = eventRows(fake.home).map((e) => e.kind)
+  assert.ok(!kinds.includes('handoff-stuck'), '不许写假 unknown 告警')
+  assert.ok(!kinds.includes('handoff-now-failed'), '不许写假失败返回事件')
+  assert.equal(fake.calls.permissions.length, 1)
+})
+
+test('1.10.0 CAPA-009 A3：not-found／未知状态／null／空壳仍 fail-closed，不等待也不确认', async () => {
+  const variants = [
+    ['not-found', { id: 'task-1', code: 'schedule_not_found' }],
+    ['unknown-status', { id: 'task-1', status: 'mystery', target: { kind: 'session', sessionId: 'session-new' } }],
+    ['null', null],
+    ['empty', {}],
+    ['wrong-id', { ...rc2CatalogEntry('another-task', 'session-old', 'session-new') }],
+    ['unknown-code', { id: 'task-1', code: 'future-code', status: 'active', target: { kind: 'session', sessionId: 'session-new' } }],
+  ]
+  for (const [label, result] of variants) {
+    const fake = await load({ dryRun: false, autoStart: false, modelPinMaxMs: 10 }, { pressure: 600_000 })
+    let runCalls = 0
+    fake.ctx.schedule.run = async () => { runCalls += 1; return result }
+    const out = await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+    assert.equal(out.ok, false, label)
+    assert.equal(out.code, 'handoff-unknown', label)
+    assert.equal(runCalls, 1, label)
+    const st = diskState(fake.home)
+    assert.equal(st.handoffOps['session-old'].phase, 'unknown', label)
+    assert.equal(st.sessions?.['session-old']?.handedAt, undefined, label)
+    assert.equal(st.pendingArchives?.['session-old'], undefined, label)
+    assert.ok(eventRows(fake.home).some((e) => e.kind === 'handoff-stuck' && e.sessionId === 'session-old'), label)
+  }
+})
+
+test('1.10.0 CAPA-009 A4：对账抢先 finalize 时，共享同一结果，handoff_now 不再被 in-flight 打回失败', async () => {
+  const fake = await load({ dryRun: false, autoStart: false, settleMs: 5, modelPinMaxMs: 15 }, { pressure: 600_000 })
+  fake.ctx.schedule.create = async (req) => {
+    fake.calls.schedule.push({ op: 'create', req })
+    return { id: 'task-rc2', kind: 'at', status: 'active', target: { kind: 'new_once', sessionId: 'session-rc2' } }
+  }
+  fake.ctx.schedule.edit = async (req) => {
+    fake.calls.schedule.push({ op: 'edit', req })
+    if (req.action === 'delete') await pause(40) // 拉长首个 finalize 的 await，让两条路径重叠
+    return { deleted: true }
+  }
+  fake.ctx.schedule.run = async () => {
+    setTimeout(() => {
+      fake.ctx.sessions.list().push({ id: 'session-rc2' })
+      fake.handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' }) // 对账路径抢先
+    }, 0)
+    return rc2CatalogEntry()
+  }
+  const out = await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  const st = diskState(fake.home)
+  assert.equal(st.handoffOps['session-old'].phase, 'handed')
+  assert.equal(st.handoffOps['session-old'].lastError, undefined)
+  assert.equal(fake.calls.permissions.length, 1, '并发收尾只设一次权限')
+  assert.equal(st.pendingArchives['session-old'].to, 'session-rc2')
+  assert.equal(fake.calls.schedule.filter((c) => c.op === 'edit' && c.req?.action === 'delete').length, 1)
+  const kinds = eventRows(fake.home).map((e) => e.kind)
+  assert.ok(!kinds.includes('handoff-now-failed'))
+  assert.ok(!kinds.includes('handoff-stuck'))
+})
+
+test('1.10.0 CAPA-009 A5：启动/对账清掉终态旧账上的伪 lastError，保留真实终态', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-1100-stale-'))
+  const store = path.join(home, 'storages', 'dsh-torch')
+  fs.mkdirSync(store, { recursive: true })
+  const seed = {
+    handoffOps: {
+      'session-old': {
+        id: 'op-old', phase: 'archived', at: '2026-12-15T15:08:42.000Z', updatedAt: '2026-12-15T15:08:45.000Z',
+        sessionId: 'session-old', to: 'session-new', docPath: path.join(store, 'doc.md'),
+        lastError: 'schedule.run 结果 (无 code)，无已确认的后继', archivedAt: '2026-12-15T15:12:27.000Z',
+      },
+    },
+  }
+  fs.writeFileSync(path.join(store, 'state.json'), JSON.stringify(seed), 'utf8')
+  const fake = await load({ dryRun: true, autoStart: false }, { home, pressure: 0 })
+  fake.handlers['agent/status']({ agent: { id: 'someone-else' }, status: 'idle' })
+  await pause(40)
+  const op = diskState(home).handoffOps['session-old']
+  assert.equal(op.phase, 'archived')
+  assert.equal(op.lastError, undefined)
+  assert.equal(op.archivedAt, '2026-12-15T15:12:27.000Z')
+  assert.ok(!eventRows(home).some((e) => e.kind === 'handoff-now-failed'))
+})
+
+test('1.10.0 CAPA-010 B1/B6：先 false，rc.2 schedule-only 且空闲 → 一次受控 true，归档成功且不碰惰性任务', async () => {
+  const fake = await load({ autoStart: false, dryRun: false, settleMs: 5 }, {
+    pressure: 600_000,
+    scheduleItems: [{
+      id: 't-far', kind: 'at', title: 'peer inbox', status: 'active',
+      scheduledAt: '2200-01-01T00:00:00.000Z', target: { kind: 'session', sessionId: 'session-old' },
+    }],
+  })
+  const flags = []
+  const origGet = fake.ctx.get
+  fake.ctx.get = (key) => {
+    if (key !== 'workspaceController') return origGet(key)
+    return {
+      archiveSession: async ({ sessionId, stopActivity }) => {
+        flags.push(stopActivity)
+        if (!stopActivity) {
+          const e = new Error(`cannot archive session '${sessionId}': the session is active (schedule)`)
+          e.name = 'RemoteError'; e.code = 'workspace/session-active'; e.isDSHRemoteError = true
+          e.details = { sessionId, activity: [{ kind: 'schedule', items: [{ id: 't-far', label: 'peer inbox' }] }] }
+          throw e
+        }
+        fake.calls.archived.push(sessionId)
+        fake.calls.archivedVia.push('workspaceController')
+      },
+    }
+  }
+  const out = await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(out.ok, true)
+  fake.handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+  await pause(80)
+  assert.deepEqual(flags, [false, true], '只允许一次非强制＋一次受控升级')
+  assert.deepEqual(fake.calls.archived, ['session-old'])
+  assert.equal(fake.calls.schedule.filter((c) => c.req?.id === 't-far' && c.op === 'edit').length, 0, '不直接删惰性占位')
+  const st = diskState(fake.home)
+  assert.equal(st.pendingArchives?.['session-old'], undefined)
+  assert.equal(st.handoffOps['session-old'].phase, 'archived')
+  assert.equal(st.handoffOps['session-old'].lastError, undefined)
+  const archived = eventRows(fake.home).filter((e) => e.kind === 'archived')
+  assert.equal(archived.length, 1)
+  assert.equal(archived[0].escalated, 'schedule-only-idle')
+  assert.ok(!eventRows(fake.home).some((e) => e.kind === 'archive-failed'))
+})
+
+test('1.10.0 CAPA-010 B2：activity 混入 turn → 不升级，仍只 false、停 pending 并退避', async () => {
+  const fake = await load({ autoStart: false, dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const flags = []
+  const origGet = fake.ctx.get
+  fake.ctx.get = (key) => {
+    if (key !== 'workspaceController') return origGet(key)
+    return {
+      archiveSession: async ({ sessionId, stopActivity }) => {
+        flags.push(stopActivity)
+        const e = new Error(`cannot archive session '${sessionId}': the session is active (schedule, turn)`)
+        e.name = 'RemoteError'; e.code = 'workspace/session-active'; e.isDSHRemoteError = true
+        e.details = { sessionId, activity: [{ kind: 'schedule', items: [] }, { kind: 'turn', items: [] }] }
+        throw e
+      },
+    }
+  }
+  await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+  fake.handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+  await pause(70)
+  assert.deepEqual(flags, [false], '有真活动绝不准改打 true')
+  assert.equal(fake.calls.archived.length, 0)
+  const st = diskState(fake.home)
+  assert.equal(st.pendingArchives['session-old'].attempts, 1)
+  assert.match(st.pendingArchives['session-old'].lastError, /active \(schedule, turn\)/)
+  const failed = eventRows(fake.home).filter((e) => e.kind === 'archive-failed')
+  assert.equal(failed.length, 1)
+  assert.equal(failed[0].stopActivity, false)
+  assert.equal(failed[0].escalated, undefined)
+})
+
+test('1.10.0 CAPA-010 B4：受控 true 也失败 → 同次 attempt、如实记错误、不假成功', async () => {
+  const fake = await load({ autoStart: false, dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const flags = []
+  const origGet = fake.ctx.get
+  fake.ctx.get = (key) => {
+    if (key !== 'workspaceController') return origGet(key)
+    return {
+      archiveSession: async ({ sessionId, stopActivity }) => {
+        flags.push(stopActivity)
+        if (!stopActivity) {
+          const e = new Error(`cannot archive session '${sessionId}': the session is active (schedule)`)
+          e.name = 'RemoteError'; e.code = 'workspace/session-active'; e.isDSHRemoteError = true
+          e.details = { sessionId, activity: [{ kind: 'schedule', items: [{ id: 't-far', label: 'peer inbox' }] }] }
+          throw e
+        }
+        throw new Error('schedule stop failed')
+      },
+    }
+  }
+  await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+  fake.handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+  await pause(70)
+  assert.deepEqual(flags, [false, true])
+  assert.equal(fake.calls.archived.length, 0)
+  const st = diskState(fake.home)
+  assert.equal(st.pendingArchives['session-old'].attempts, 1, 'false 与受控 true 是同一个 attempt')
+  assert.equal(st.pendingArchives['session-old'].lastError, 'schedule stop failed')
+  assert.equal(st.handoffOps['session-old'].phase, 'handed', '没归档成功就不改 archived')
+  const failed = eventRows(fake.home).filter((e) => e.kind === 'archive-failed')
+  assert.equal(failed.length, 1)
+  assert.equal(failed[0].stopActivity, true)
+  assert.equal(failed[0].attempts, 1)
+  assert.equal(failed[0].error, 'schedule stop failed')
+  assert.equal(failed[0].escalated, 'schedule-only-idle')
+  assert.ok(!eventRows(fake.home).some((e) => e.kind === 'archived'))
+})
+
+test('1.10.0 CAPA-010 B2 边界：拒绝回来时会话已转 running → 即使只有 schedule 也不升级', async () => {
+  const fake = await load({ autoStart: false, dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const flags = []
+  const origGet = fake.ctx.get
+  fake.ctx.get = (key) => {
+    if (key !== 'workspaceController') return origGet(key)
+    return {
+      archiveSession: async ({ sessionId, stopActivity }) => {
+        flags.push(stopActivity)
+        fake.handlers['agent/status']({ agent: { id: 'session-old' }, status: 'running' }) // 第一次调用途中起新轮
+        const e = new Error(`cannot archive session '${sessionId}': the session is active (schedule)`)
+        e.name = 'RemoteError'; e.code = 'workspace/session-active'; e.isDSHRemoteError = true
+        e.details = { sessionId, activity: [{ kind: 'schedule', items: [{ id: 't-far', label: 'peer inbox' }] }] }
+        throw e
+      },
+    }
+  }
+  await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+  fake.handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+  await pause(70)
+  assert.deepEqual(flags, [false], '检测到 running 后不得再发 true')
+  assert.equal(fake.calls.archived.length, 0)
+  const st = diskState(fake.home)
+  assert.equal(st.pendingArchives['session-old'].attempts, 1)
+  const failed = eventRows(fake.home).filter((e) => e.kind === 'archive-failed')
+  assert.equal(failed[0].stopActivity, false)
+})

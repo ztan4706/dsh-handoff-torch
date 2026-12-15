@@ -1,5 +1,15 @@
 # 变更日志
 
+## 1.10.0 — 2026-12-16
+
+**rc.2 契约耦合修复：交接确认误报（CAPA-009／issue #1）与空闲 schedule-only 自动归档被拒（CAPA-010／issue #2）。**
+
+- **确认通道（CAPA-009／#1）**：rc.2 的 `schedule.run` 成功分支返回 `ScheduleCatalogEntry`（任务条目，**无 `code`**），1.9.0 只认 `code:'ok'`/pending 导致四例 `handoff-unknown` 假失败。新增 `lib/host-contract.js` 按真实返回形状分类：同任务条目、已知状态与目标才 admitted；旧 `code:'ok'` 兼容，pending 照旧等待，throw／not-found／未知 code／未知 status／空壳仍 fail-closed。真实成功有限等待后继并 finalize，不再写 `handoff-stuck`/`handoff-now-failed`。
+- **并发收尾与旧账**：`finalizingOps` 改单飞共享结果，`handoff_now` 与对账同时收尾时等待同一 Promise，不再被 `finalize:in-flight` 打回假失败；进入 handed/archived 时清 `lastError`，启动/周期对账清掉终态旧账上的伪 `lastError`（保留 archivedAt/历史）。
+- **空闲 schedule-only 受控归档（CAPA-010／#2）**：rc.2 把指向旧会话的所有 active schedule（包括 2200 年 peer 占位）都列为活动。第一次仍 `stopActivity:false`；只在结构化 `workspace/session-active` 明确仅 `schedule` 活动且旧会话已闲时，才允许同一 attempt 内一次 `stopActivity:true`，让 rc.2 写归档并自行清理阻塞任务。activity 混有 turn/subagent/job、running、普通错误或旧宿主无结构错误一律不升级、不猜文案，保留 H-07 的退避保护；deadline／人工强归档不变。成功后 archived 事件带 `escalated:'schedule-only-idle'`。
+- **不动的边界**：`retargetSchedules` 继续跳过 >365 天惰性 at 任务，不直接 edit 删除，不碰 CAPA-008 的通知风暴修复；`deliver()` 的普通投递路径保持原样（其异常 status 无 code 时不记事件，交一档审核另判）。H-10、`engines.dsh` 声明均未夹带。
+- **测试**：单测 83→89（新增 `tests/host-contract.test.mjs` 6 条）；smoke 74→82（新增 rc.2 真实条目、未知形状、并发 finalize、旧 lastError 清理、schedule-only 空闲升级、混合族不升级、拒绝途中转 running 不升级、升级再失败如实记账）。两条红例先在 1.9.0 仓库外副本上失败，修复后转绿。全套 **171 条，0 FAIL**。**装上新版需要重启 DSH。**
+
 ## 1.9.0 — 2026-12-15
 
 **CHG-TORCH-2605：按质检报告做一轮硬化——修 13 项 P1＋L-05＋真机焦点延迟 F-01；H-10 仍记 P1、延后另单。**

@@ -28,6 +28,7 @@ import { bucketFor, docDirFor } from './lib/rooms.js'
 // 1.7.0（CAPA-006）：coupling 生命周期判定——重载不是卸载
 import { COUPLE_DEFAULTS, decideRestore, lineLabel, newInstanceId, normalizeLevel } from './lib/couple.js'
 import { StateStore } from './lib/state.js'
+import { classifyScheduleRunResult, isScheduleOnlyRefusal } from './lib/host-contract.js'
 
 // 状态栏那个「handoff xx%」：把一个投影（wire.view）送到浏览器，客户端直接读，不自己折事件。
 // 口径：只认 provider 在 assistant/message 里报的 usage.inputTokens（= 上一次请求的 prompt 大小），
@@ -1243,16 +1244,19 @@ export function apply(ctx, config = {}) {
         if (d.handoffOps?.[id] && ['handed', 'retarget-failed'].includes(d.handoffOps[id].phase)) {
           d.handoffOps[id].phase = 'archived'
           d.handoffOps[id].archivedAt = d.handoffOps[id].archivedAt || iso()
+          delete d.handoffOps[id].lastError
         }
       })
       return true
     }
     if (!force && isSessionRunning(id)) return false
-    // 1.9.0 / H-07：普通「等这一轮结束」的归档只许非强制。
-    // 宿主 RPC 抖动时以前会立刻改打 stopActivity:true，把刚好开始新轮或只是抖动的会话硬停。
-    // 失败就保留 pending、退避后仍用 false 重试；只有显式 force / deadline 才允许停活动。
+    // 1.9.0 / H-07：普通归档第一次只许非强制，RPC 抖动不得顺手硬停。
+    // 1.10.0：唯一例外是下面结构化、仅 schedule、且旧会话已闲时的受控升级；
+    // 其他失败保留 pending、退避后仍用 false，显式 force / deadline 才可停活动。
     const now = Date.now()
     if (!force && Number(p.retryAt) > now) return false
+    let stoppedForSchedule = false
+    let escalated = ''
     try {
       await archiveSessionVia(id, force === true)
     } catch (err) {
@@ -1261,33 +1265,61 @@ export function apply(ctx, config = {}) {
         event({ kind: 'archive-failed', sessionId: id, to: p.to || null, why, stopActivity: true, error: String(err.message || err) })
         return false
       }
-      const attempts = Number(p.attempts || 0) + 1
-      const retryAt = now + Math.min(60_000, 1000 * 2 ** Math.min(6, attempts - 1))
-      const lastError = String(err.message || err)
-      commit((d) => {
-        if (!d.pendingArchives) d.pendingArchives = {}
-        const cur = d.pendingArchives[id]
-        if (!cur) return
-        cur.attempts = attempts
-        cur.retryAt = retryAt
-        cur.lastError = lastError
-        cur.lastTriedAt = now
-      })
-      warn(`归档旧会话失败（${id}），保留待归档，第 ${attempts} 次重试排在 ${new Date(retryAt).toISOString()}：` + err.message)
-      event({ kind: 'archive-failed', sessionId: id, to: p.to || null, why, stopActivity: false, attempts, retryAt, error: lastError })
-      schedulePendingArchive(id, Math.max(0, retryAt - Date.now()))
-      return false
+      let finalErr = err
+      // 1.10.0 / CAPA-010：rc.2 把指向旧会话的 active schedule（连同 2200 年
+      // 惰性 peer 占位）算作活动，普通归档必被拒。只在结构化拒绝明确只有
+      // schedule、且这一轮确实已闲时，才允许一次受控的 stopActivity:true。
+      // 有 turn/subagent/job、运行中、普通异常、旧宿主无结构错误，仍走原
+      // H-07 路径，始终 stopActivity:false，绝不靠字符串猜。
+      if (isScheduleOnlyRefusal(err, id) && !isSessionRunning(id)) {
+        stoppedForSchedule = true
+        try {
+          await archiveSessionVia(id, true)
+          escalated = 'schedule-only-idle'
+        } catch (err2) {
+          finalErr = err2
+        }
+      }
+      if (!escalated) {
+        const attempts = Number(p.attempts || 0) + 1
+        const retryAt = now + Math.min(60_000, 1000 * 2 ** Math.min(6, attempts - 1))
+        const lastError = String(finalErr?.message || finalErr)
+        commit((d) => {
+          if (!d.pendingArchives) d.pendingArchives = {}
+          const cur = d.pendingArchives[id]
+          if (!cur) return
+          cur.attempts = attempts
+          cur.retryAt = retryAt
+          cur.lastError = lastError
+          cur.lastTriedAt = now
+        })
+        warn(`归档旧会话失败（${id}），保留待归档，第 ${attempts} 次重试排在 ${new Date(retryAt).toISOString()}：` + lastError)
+        event({
+          kind: 'archive-failed', sessionId: id, to: p.to || null, why,
+          stopActivity: stoppedForSchedule, attempts, retryAt, error: lastError,
+          ...(stoppedForSchedule ? { escalated: 'schedule-only-idle' } : {}),
+        })
+        schedulePendingArchive(id, Math.max(0, retryAt - Date.now()))
+        return false
+      }
     }
     commit((d) => {
       if (d.pendingArchives) delete d.pendingArchives[id]
-      if (d.handoffOps?.[id] && d.handoffOps[id].phase === 'handed') {
-        d.handoffOps[id].phase = 'archived'
-        d.handoffOps[id].archivedAt = iso()
-        d.handoffOps[id].updatedAt = iso()
+      const op = d.handoffOps?.[id]
+      if (op) {
+        if (op.phase === 'handed') {
+          op.phase = 'archived'
+          op.archivedAt = iso()
+          op.updatedAt = iso()
+        }
+        delete op.lastError
       }
     })
     invalidateArchivedCache()
-    event({ kind: 'archived', sessionId: id, to: p.to || null, why, afterTurn: why !== 'deadline' })
+    event({
+      kind: 'archived', sessionId: id, to: p.to || null, why, afterTurn: why !== 'deadline',
+      ...(escalated ? { escalated } : {}),
+    })
     log(`旧会话这一轮说完了，已归档 ${id}${p.to ? ` → ${p.to}` : ''}（${why}）`)
     return true
   }
@@ -1963,7 +1995,7 @@ export function apply(ctx, config = {}) {
   }
 
   const OP_PHASES_OPEN = new Set(['prepared', 'spawning', 'spawned', 'unknown', 'retarget-failed'])
-  const finalizingOps = new Set()
+  const finalizingOps = new Map()
   function handoffOpOf(sessionId) {
     const id = String(sessionId || '')
     return (id && state.handoffOps?.[id]) || null
@@ -1998,9 +2030,30 @@ export function apply(ctx, config = {}) {
     const source = String(sourceId || '')
     const target = String(to || '')
     if (!source || !target || !opId) return { ok: false, stage: 'finalize', code: 'bad-op' }
-    if (finalizingOps.has(source)) return { ok: false, stage: 'finalize', code: 'in-flight' }
-    finalizingOps.add(source)
+    const running = finalizingOps.get(source)
+    if (running) {
+      let first = null
+      try {
+        first = await running
+      } catch {
+        /* the owner reports its own failure */
+      }
+      const cur = handoffOpOf(source)
+      if (cur && (cur.phase === 'handed' || cur.phase === 'archived')) {
+        return { ok: true, already: true, to: target, docPath: cur.docPath, presetCheck: cur.presetCheck || null }
+      }
+      return first && first.ok ? first : { ok: false, stage: 'finalize', code: 'in-flight' }
+    }
+    const work = finalizeConfirmedHandoffOnce(source, target, opId)
+    finalizingOps.set(source, work)
     try {
+      return await work
+    } finally {
+      if (finalizingOps.get(source) === work) finalizingOps.delete(source)
+    }
+  }
+
+  async function finalizeConfirmedHandoffOnce(source, target, opId) {
       let op = handoffOpOf(source)
       if (!op || op.id !== opId) return { ok: false, stage: 'finalize', code: 'op-missing' }
       if (op.phase === 'handed' || op.phase === 'archived') {
@@ -2091,6 +2144,7 @@ export function apply(ctx, config = {}) {
         o.to = target
         o.presetCheck = presetCheck
         o.retarget = retarget
+        delete o.lastError
         if (!d.sessions) d.sessions = {}
         const row = d.sessions[source] || (d.sessions[source] = {})
         row.handedAt = row.handedAt || stamp
@@ -2125,9 +2179,6 @@ export function apply(ctx, config = {}) {
         warn(`改指未完成：source=${source}，未完成 ${retarget.failed.length} 项${retarget.listError ? '，列任务失败：' + retarget.listError : ''}；已停住，不归档旧会话`)
       }
       return { ok: true, to: target, docPath: op.docPath, presetCheck, retarget }
-    } finally {
-      finalizingOps.delete(source)
-    }
   }
 
   async function reconcileHandoffOps() {
@@ -2135,6 +2186,16 @@ export function apply(ctx, config = {}) {
     for (const [source, snapshot] of Object.entries(state.handoffOps || {})) {
       if (!snapshot || typeof snapshot !== 'object') continue
       if (finalizingOps.has(source)) continue
+      // 1.10.0 / CAPA-009：旧版可能把确认误报的 lastError 留在终态上；只清
+      // handed/archived 的伪失败，未决态仍保留真实错误供排障。
+      if ((snapshot.phase === 'handed' || snapshot.phase === 'archived')
+        && Object.prototype.hasOwnProperty.call(snapshot, 'lastError')) {
+        commit((d) => {
+          const cur = d.handoffOps?.[source]
+          if (cur && (cur.phase === 'handed' || cur.phase === 'archived')) delete cur.lastError
+        })
+        touched = true
+      }
       if (OP_PHASES_OPEN.has(snapshot.phase)) {
         touched = true
         if (snapshot.phase === 'prepared') continue
@@ -2381,6 +2442,7 @@ export function apply(ctx, config = {}) {
           runError = String(err?.message || err)
         }
         const code = String(runResult?.code || '')
+        const runKind = classifyScheduleRunResult(runResult, taskId)
         const fromRun = explicitSessionId(runResult)
         const to = fromRun || reserved || String(op.to || '') || ''
         if (to) {
@@ -2390,7 +2452,7 @@ export function apply(ctx, config = {}) {
           })
         }
         let exists = false
-        if (!runError && to && (code === 'ok' || code === 'schedule_execution_pending')) {
+        if (!runError && to && (runKind === 'admitted' || runKind === 'pending')) {
           exists = await waitForSuccessor(to, cfg.modelPinMaxMs)
         }
         if (exists) {
