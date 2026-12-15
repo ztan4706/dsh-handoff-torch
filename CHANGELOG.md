@@ -1,8 +1,10 @@
 # 变更日志
 
-## 1.10.0 — 2026-12-16
+## 1.11.0 — 2026-12-16
 
 **rc.2 契约耦合修复：交接确认误报（CAPA-009／issue #1）与空闲 schedule-only 自动归档被拒（CAPA-010／issue #2）。**
+
+- 版本说明：范围仍为定稿 CHG-TORCH-2606。首次内部候选 `1.10.0` 打包后独立复审发现归档在途并发并加固，重打被 `version-bump` 闸拦（未拿 force 绕）；按本屋 V 规则运行时内容调整升 y，未发布的候选改为 **1.11.0**，验收口径不变。
 
 - **确认通道（CAPA-009／#1）**：rc.2 的 `schedule.run` 成功分支返回 `ScheduleCatalogEntry`（任务条目，**无 `code`**），1.9.0 只认 `code:'ok'`/pending 导致四例 `handoff-unknown` 假失败。新增 `lib/host-contract.js` 按真实返回形状分类：同任务条目、已知状态与目标才 admitted；旧 `code:'ok'` 兼容，pending 照旧等待，throw／not-found／未知 code／未知 status／空壳仍 fail-closed。真实成功有限等待后继并 finalize，不再写 `handoff-stuck`/`handoff-now-failed`。
 - **并发收尾与旧账**：`finalizingOps` 改单飞共享结果，`handoff_now` 与对账同时收尾时等待同一 Promise，不再被 `finalize:in-flight` 打回假失败；归档侧 `archivePending` 也加在途单飞，idle／sweep 重复触发不会重复发受控 true 或写两条 archived；进入 handed/archived 时清 `lastError`，启动/周期对账清掉终态旧账上的伪 `lastError`（保留 archivedAt/历史）。
