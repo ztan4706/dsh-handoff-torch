@@ -13,11 +13,14 @@ function fakeContext({
   existing = {},
   webServer = null,
   scheduleItems = [],
+  projections = null,
+  initialModel = null,
 } = {}) {
   const handlers = {}
   const calls = { schedule: [], registered: [], defs: [], archived: [], archivedVia: [], renamed: [], permissions: [], modelSaves: [] }
   // 全局默认模型：真实宿主里 `agentDefaultModel.saveSelection` 会写 profile 配置。
   const modelState = { current: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' } }
+  if (initialModel) modelState.current = { ...initialModel }
   const live = [{ id: 'session-old' }]
   const cleanups = []
   const ctx = {
@@ -51,7 +54,9 @@ function fakeContext({
             modelState.current = next
           },
         },
-        agents: { get: (id) => ({ session: { id, header: { agentPreset: 'cordis' } } }) },
+        agents: {
+          get: (id) => (live.some((x) => String(x.id) === String(id)) ? { session: { id, header: { agentPreset: 'cordis' } } } : undefined),
+        },
         workspaceRegistry: {
           archiveSession: async (id) => {
             calls.archived.push(id)
@@ -75,6 +80,7 @@ function fakeContext({
         }
       }
       if (webServer) table.webServer = webServer
+      if (projections) table.sessionProjections = projections
       return table[key]
     },
     workingDirectory: { get: () => '/workspace/demo' },
@@ -84,7 +90,12 @@ function fakeContext({
       },
       async create(req) {
         calls.schedule.push({ op: 'create', req })
-        if (req?.target?.kind === 'new_once') live.push({ id: 'session-new' })
+        if (req?.target?.kind === 'new_once') {
+          live.push({ id: 'session-new' })
+          // 真宿主在 create 时就给 new_once 预约 target.sessionId（1.5.7 起旧代码也依赖这点）；
+          // 1.9.0 起它也是 H-04 允许的后继 id 来源之一，不再用 sessions.list 差集猜。
+          return { id: 'task-1', target: { kind: 'new_once', sessionId: 'session-new' } }
+        }
         return { id: 'task-1' }
       },
       async run() {
@@ -106,7 +117,7 @@ function fakeContext({
       },
     },
   }
-  return { ctx, handlers, calls, cleanups }
+  return { ctx, handlers, calls, cleanups, modelState }
 }
 
 function fakeAgent(id = 'session-old', cwd = '/workspace/demo', model = null) {
@@ -151,6 +162,28 @@ async function load(config, opts = {}) {
 
 function docs(dir) {
   return fs.readdirSync(dir).filter((f) => f.endsWith('.md'))
+}
+
+/** L-02：逐行解析事件，按 kind+sessionId 找；必须恰好一条 unknown 且 docPath 对得上。缺证据不再算通过。 */
+function assertHandoffUnknown(eventsText, sessionId, docPath) {
+  const rows = []
+  for (const line of String(eventsText || '').split('\n')) {
+    if (!line.trim()) continue
+    let row
+    try {
+      row = JSON.parse(line)
+    } catch (err) {
+      throw new Error('事件日志有坏 JSON 行：' + err.message)
+    }
+    if (row?.kind === 'handoff' && String(row.sessionId) === String(sessionId)) rows.push(row)
+  }
+  assert.equal(rows.length, 1, `会话 ${sessionId} 的 handoff 事件必须恰好一条（实际 ${rows.length}）`)
+  const ev = rows[0]
+  assert.equal(ev.level, 'unknown', '手动交接的 level 必须是 unknown，不许兜底 hard')
+  assert.equal(ev.basis, '', '手动交接没有阈值口径，basis 要空')
+  assert.equal(String(ev.sessionId), String(sessionId))
+  assert.equal(String(ev.docPath), String(docPath))
+  return ev
 }
 
 test('apply() 注册了 turn-stopping 和七个工具', async () => {
@@ -198,6 +231,7 @@ test('接班 id 用 schedule.run 的 target.sessionId，不靠列表差集猜', 
     return { id: 'task-target' }
   }
   fake.ctx.schedule.run = async () => ({ code: 'ok', target: { sessionId: 'session-picked' } })
+  fake.ctx.sessions.list().push({ id: 'session-picked' })
   const def = fake.calls.defs.find((d) => d.name === 'handoff_now')
   const out = await def.execute({ force: true }, { agent: fakeAgent('session-claimer') })
   assert.equal(out.to, 'session-picked')
@@ -526,14 +560,14 @@ test('本机没 peer：不碰它的设置', async () => {
   assert.equal(st.coupling.peerPresent, false)
 })
 
-test('卸载 handoff 时把 peer 的 handoff 放回 auto（别让关插件变成没人交接）', async () => {
+test('卸载 handoff 时把 peer 的 handoff 还原成原值（原本没有这个字段就删键，H-09）', async () => {
   // 1.7.0：还原走宽限期——测试里调到 60ms 才不用等 5 秒
   const { cleanups } = await load({ dryRun: true, restoreGraceMs: 60 }, { pressure: 141_397, existing: { peer_inbox: { name: 'peer_inbox' } } })
   const f = path.join(process.env.DSH_HOME, 'storages', 'dsh-peer', 'settings.json')
   assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).handoff, 'off')
   for (const d of cleanups.reverse()) await d()
   await new Promise((r) => setTimeout(r, 200))
-  assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).handoff, 'auto')
+  assert.equal(Object.prototype.hasOwnProperty.call(JSON.parse(fs.readFileSync(f, 'utf8')), 'handoff'), false, '原本没有 handoff 字段：还原不能凭空写 auto')
 })
 
 test('1.7.0（CAPA-006）：profile 重载不还原 peer 的 handoff', async () => {
@@ -1200,10 +1234,7 @@ test('预设：projcache（实时）优先于 header（建会话时的旧值）'
   assert.match(ev, /"kind":"preset-check"/)
   // 1.7.0（CAPA-006）：交接事件不许再拿 hard 兜底。
   // 这一条是**手动 handoff_now**（不是到线自动起的），所以 level 必须是 unknown —— 账上不许假装是硬线。
-  const handoffEv = ev.split('\n').filter((l) => l.includes('"kind":"handoff"')).pop() || ''
-  if (handoffEv) {
-    assert.match(handoffEv, /"level":"unknown"/, '手动交接的事件 level 要写 unknown，不许兜底成 hard')
-  }
+  assertHandoffUnknown(ev, 'session-old', out.docPath)
 })
 
 test('撞棒闸：刚往手工交接目录写过东西的会话，handoff_now 要 force 才肯再起一棒', async () => {
@@ -1449,4 +1480,487 @@ test('归档焦点接口：没有归档事件时返回空数组（1.8.0）', asy
   assert.equal(body.ok, true)
   assert.deepEqual(body.items, [])
   assert.ok(mod)
+})
+
+// ---------------------------------------------------------------- CHG-TORCH-2605 / 1.9.0 回归
+function diskState(home) {
+  return JSON.parse(fs.readFileSync(path.join(home, 'storages', 'dsh-torch', 'state.json'), 'utf8'))
+}
+function eventRows(home) {
+  const f = path.join(home, 'storages', 'dsh-torch', 'events.jsonl')
+  return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
+}
+const pause = (ms) => new Promise((done) => setTimeout(done, ms))
+
+test('1.9.0 H-02：autoStart:false 与 dryRun 连过硬线只产出一份文档/一条 handoff 事件；回落再跨才重来', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-nudge-'))
+  const a = await load({ autoStart: false, dryRun: false, handoffDir: dir }, { pressure: 650_000 })
+  for (let i = 0; i < 3; i += 1) await a.handlers['agent/turn-stopping']({ agent: fakeAgent('session-nudge') })
+  assert.equal(docs(dir).length, 1, '三轮只写一份')
+  assert.equal(eventRows(a.home).filter((e) => e.kind === 'handoff').length, 1)
+  assert.equal(a.calls.schedule.filter((c) => c.op === 'create' && c.req?.target?.kind === 'new_once').length, 0)
+  let row = diskState(a.home).sessions['session-nudge']
+  assert.equal(row.handedAt, undefined, '只提醒不标已交接')
+  assert.ok(row.nudgedAt && row.hardGate)
+  const firstNudge = row.nudgedAt
+  await pause(5)
+  let current = 650_000
+  const origGet = a.ctx.get
+  a.ctx.get = (key) => (key === 'tokenMeter' ? { contextPressure: () => ({ pressureTokens: current, contextWindow: 1_048_576 }) } : origGet(key))
+  current = 100_000
+  await a.handlers['agent/turn-stopping']({ agent: fakeAgent('session-nudge') })
+  current = 650_000
+  await a.handlers['agent/turn-stopping']({ agent: fakeAgent('session-nudge') })
+  assert.equal(docs(dir).length, 2, '回落后再次跨线才重新提醒')
+  assert.notEqual(diskState(a.home).sessions['session-nudge'].nudgedAt, firstNudge)
+
+  const dryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-dry-'))
+  const b = await load({ autoStart: true, dryRun: true, handoffDir: dryDir }, { pressure: 650_000 })
+  for (let i = 0; i < 3; i += 1) await b.handlers['agent/turn-stopping']({ agent: fakeAgent('session-dry-auto') })
+  assert.equal(docs(dryDir).length, 1)
+  assert.equal(eventRows(b.home).filter((e) => e.kind === 'handoff').length, 1)
+  assert.equal(b.calls.schedule.filter((c) => c.op === 'create' && c.req?.target?.kind === 'new_once').length, 0)
+  row = diskState(b.home).sessions['session-dry-auto']
+  assert.equal(row.handedAt, undefined)
+  assert.ok(row.dryRunAt)
+})
+
+test('1.9.0 H-03：初始文档写不出来 → fail-closed，零起棒/改指/归档/成功事件', async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-docfail-'))
+  const blocked = path.join(homeDir, 'this-is-a-file')
+  fs.writeFileSync(blocked, 'x')
+  const badDir = path.join(blocked, 'handoff')
+  const fake = await load({ autoStart: true, dryRun: false, handoffDir: badDir }, { pressure: 650_000 })
+  await fake.handlers['agent/turn-stopping']({ agent: fakeAgent('session-docfail') })
+  const st = diskState(fake.home)
+  const row = st.sessions['session-docfail']
+  assert.equal(row?.handedAt, undefined)
+  assert.equal(row?.handoff, undefined)
+  assert.equal(st.handoffOps?.['session-docfail'], undefined)
+  assert.equal(st.pendingArchives?.['session-docfail'], undefined)
+  assert.equal(fake.calls.schedule.length, 0, '文档失败不许有任何 schedule 副作用')
+  assert.equal(fake.calls.permissions.length, 0)
+  assert.equal(fake.calls.archived.length, 0)
+  assert.ok(eventRows(fake.home).some((e) => e.kind === 'handoff-failed' && e.stage === 'doc'))
+  assert.equal(eventRows(fake.home).filter((e) => e.kind === 'handoff').length, 0)
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_now')
+  const out = await def.execute({ force: true }, { agent: fakeAgent('session-docfail') })
+  assert.equal(out.ok, false)
+  assert.equal(out.stage, 'doc')
+  assert.equal(fake.calls.schedule.length, 0)
+})
+
+test('1.9.0 H-04：只认 run/任务显式给的 id；旁边手开的会话不碰，没 id 不猜差集', async () => {
+  const fake = await load({ dryRun: false, autoStart: false, settleMs: 5 }, { pressure: 600_000 })
+  const origCreate = fake.ctx.schedule.create
+  fake.ctx.schedule.create = async (req) => {
+    if (req?.target?.kind === 'new_once') {
+      fake.calls.schedule.push({ op: 'create', req })
+      const live = fake.ctx.sessions.list()
+      live.push({ id: 'session-user' }, { id: 'session-real' })
+      return { id: 'task-real', target: { kind: 'new_once', sessionId: 'session-real' } }
+    }
+    return origCreate(req)
+  }
+  fake.ctx.schedule.run = async () => ({ code: 'ok' })
+  let out = await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  assert.equal(out.to, 'session-real')
+  let st = diskState(fake.home)
+  assert.equal(st.sessions['session-old'].handoff.to, 'session-real')
+  assert.equal(st.pendingArchives['session-old'].to, 'session-real')
+  assert.deepEqual(fake.calls.permissions.map((p) => p[0]), ['session-real'])
+  assert.equal(st.sessions['session-user'], undefined)
+  assert.equal(st.spawned?.['session-user'], undefined)
+
+  const b = await load({ dryRun: false, autoStart: false, settleMs: 5 }, { pressure: 600_000 })
+  b.ctx.sessions.list().push({ id: 'session-user-2' })
+  b.ctx.schedule.create = async (req) => {
+    b.calls.schedule.push({ op: 'create', req })
+    return { id: 'task-noid' }
+  }
+  let runCalls = 0
+  b.ctx.schedule.run = async () => { runCalls += 1; return { code: 'schedule_execution_pending' } }
+  out = await b.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(out.ok, false)
+  assert.equal(out.code, 'handoff-unknown')
+  assert.equal(runCalls, 1)
+  st = diskState(b.home)
+  assert.equal(st.sessions['session-old']?.handedAt, undefined)
+  assert.equal(st.sessions['session-old']?.handoff, undefined)
+  assert.equal(st.pendingArchives?.['session-old'], undefined)
+  assert.equal(st.handoffOps['session-old'].phase, 'unknown')
+  assert.equal(st.spawned?.['session-user-2'], undefined)
+  assert.deepEqual(b.calls.permissions, [])
+  assert.equal(b.calls.archived.length, 0)
+})
+
+test('1.9.0 H-05/H-08：run 只派一次；pending 超时停 unknown，后续预约 id 出现才对账收尾', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-atmost-'))
+  const fake = await load({ autoStart: true, dryRun: false, settleMs: 5, modelPinMaxMs: 40, handoffDir: dir }, { pressure: 650_000 })
+  const origCreate = fake.ctx.schedule.create
+  fake.ctx.schedule.create = async (req) => {
+    if (req?.target?.kind === 'new_once') {
+      fake.calls.schedule.push({ op: 'create', req })
+      return { id: 'task-res' }
+    }
+    return origCreate(req)
+  }
+  let runCalls = 0
+  fake.ctx.schedule.run = async () => {
+    runCalls += 1
+    return { code: 'schedule_execution_pending', target: { sessionId: 'session-reserved' } }
+  }
+  await fake.handlers['agent/turn-stopping']({ agent: fakeAgent('session-old') })
+  let st = diskState(fake.home)
+  assert.equal(runCalls, 1, 'run 只调用一次')
+  assert.equal(fake.calls.schedule.filter((c) => c.op === 'create' && c.req?.target?.kind === 'new_once').length, 1)
+  assert.equal(st.handoffOps['session-old'].phase, 'unknown')
+  assert.equal(st.handoffOps['session-old'].taskId, 'task-res')
+  assert.equal(st.handoffOps['session-old'].to, 'session-reserved')
+  assert.equal(st.sessions['session-old']?.handedAt, undefined)
+  assert.equal(st.pendingArchives?.['session-old'], undefined)
+  assert.ok(!fake.calls.schedule.some((c) => c.op === 'edit' && c.req?.id === 'task-res' && c.req?.action === 'delete'), 'unknown 不删任务')
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_now')
+  await fake.handlers['agent/turn-stopping']({ agent: fakeAgent('session-old') })
+  let again = await def.execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(again.ok, false)
+  assert.equal(again.code, 'handoff-pending')
+  assert.equal(runCalls, 1, '下一轮/force 都不能二次派发')
+  assert.equal(fake.calls.schedule.filter((c) => c.op === 'create' && c.req?.target?.kind === 'new_once').length, 1)
+  // 迟到的接班人出现了：只对账、补账，不再 run。
+  fake.ctx.sessions.list().push({ id: 'session-reserved' })
+  await fake.handlers['agent/turn-stopping']({ agent: fakeAgent('session-old') })
+  st = diskState(fake.home)
+  assert.equal(runCalls, 1)
+  assert.equal(st.handoffOps['session-old'].phase, 'handed')
+  assert.equal(st.sessions['session-old'].handedAt !== undefined, true)
+  assert.equal(st.sessions['session-old'].handoff.to, 'session-reserved')
+  assert.equal(st.pendingArchives['session-old'].to, 'session-reserved')
+  assert.equal(st.lastHandoffTo, 'session-reserved')
+  assert.equal(eventRows(fake.home).filter((e) => e.kind === 'handoff-stuck').length, 1, '告警去重')
+
+  const thrown = await load({ autoStart: false, dryRun: false, modelPinMaxMs: 30 }, { pressure: 600_000 })
+  let callsThrown = 0
+  thrown.ctx.schedule.run = async () => { callsThrown += 1; throw new Error('rpc-lost-after-send') }
+  const out2 = await thrown.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-throw') })
+  assert.equal(out2.ok, false)
+  assert.equal(out2.code, 'handoff-unknown')
+  assert.equal(callsThrown, 1)
+  assert.equal(diskState(thrown.home).handoffOps['session-throw'].phase, 'unknown')
+})
+
+test('1.9.0 H-06：单项改指失败/list 失败都不归档；恢复后只补失败项', async () => {
+  const soon = new Date(Date.now() + 3600_000).toISOString()
+  const items = [
+    { id: 't-good', kind: 'rrule', status: 'active', target: { kind: 'session', sessionId: 'session-old' } },
+    { id: 't-bad', kind: 'at', scheduledAt: soon, status: 'active', target: { kind: 'session', sessionId: 'session-old' } },
+  ]
+  const fake = await load({ dryRun: false, autoStart: false, settleMs: 5 }, { pressure: 600_000, scheduleItems: items })
+  let failBad = true
+  fake.ctx.schedule.edit = async (req) => {
+    fake.calls.schedule.push({ op: 'edit', req })
+    if (req.action === 'update') {
+      const t = items.find((x) => x.id === req.id)
+      if (t?.id === 't-bad' && failBad) throw new Error('edit-rpc-down')
+      if (t) t.target = { kind: 'session', sessionId: req.patch.target.sessionId }
+    }
+    return {}
+  }
+  const out = await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  let st = diskState(fake.home)
+  assert.equal(st.handoffOps['session-old'].phase, 'retarget-failed')
+  assert.deepEqual(st.handoffOps['session-old'].retarget.failed.map((f) => f.id), ['t-bad'])
+  assert.equal(st.pendingArchives?.['session-old'], undefined, '改指未完成绝不排归档')
+  assert.equal(fake.calls.archived.length, 0)
+  assert.ok(eventRows(fake.home).some((e) => e.kind === 'retarget-failed'))
+  failBad = false
+  fake.handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+  await pause(45)
+  const updates = fake.calls.schedule.filter((c) => c.op === 'edit' && c.req?.action === 'update').map((c) => c.req.id)
+  assert.deepEqual(updates, ['t-good', 't-bad', 't-bad'], '重试只重打仍指向旧会话的 t-bad')
+  assert.deepEqual(fake.calls.archived, ['session-old'])
+  st = diskState(fake.home)
+  assert.equal(st.pendingArchives['session-old'], undefined)
+  assert.equal(st.handoffOps['session-old'].phase, 'archived')
+
+  const listed = await load({ autoStart: false, dryRun: false }, { pressure: 600_000 })
+  listed.ctx.schedule.list = async () => { throw new Error('list-down') }
+  const out2 = await listed.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-listfail') })
+  assert.equal(out2.ok, true)
+  const st2 = diskState(listed.home)
+  assert.equal(st2.handoffOps['session-listfail'].phase, 'retarget-failed')
+  assert.match(st2.handoffOps['session-listfail'].retarget.listError, /list-down/)
+  assert.equal(st2.pendingArchives?.['session-listfail'], undefined)
+  assert.equal(listed.calls.archived.length, 0)
+})
+
+test('1.9.0 H-07：普通归档失败只退避重试且始终 stopActivity:false；不自动强停', async () => {
+  const fake = await load({ autoStart: false, dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  let fail = true
+  const stopFlags = []
+  const origGet = fake.ctx.get
+  fake.ctx.get = (key) => {
+    if (key !== 'workspaceController') return origGet(key)
+    return {
+      archiveSession: async ({ sessionId, stopActivity }) => {
+        stopFlags.push(stopActivity)
+        if (fail) throw new Error('rpc-jitter')
+        fake.calls.archived.push(sessionId)
+      },
+    }
+  }
+  const out = await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(out.ok, true)
+  fake.handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+  await pause(40)
+  let st = diskState(fake.home)
+  assert.deepEqual(stopFlags, [false], '第一次普通归档只许 false')
+  assert.equal(st.pendingArchives['session-old'].attempts, 1)
+  assert.ok(st.pendingArchives['session-old'].retryAt > Date.now() - 10)
+  assert.equal(fake.calls.archived.length, 0)
+  assert.ok(eventRows(fake.home).some((e) => e.kind === 'archive-failed' && e.stopActivity === false))
+  fail = false
+  await pause(1150)
+  assert.deepEqual(stopFlags, [false, false], '自动重试也不得改打 stopActivity:true')
+  assert.deepEqual(fake.calls.archived, ['session-old'])
+  st = diskState(fake.home)
+  assert.equal(st.pendingArchives['session-old'], undefined)
+})
+
+test('1.9.0 H-08：派发意图后中断的 op，重启只对账不重派；确认后继才补 handedAt', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-reconcile-'))
+  const store = path.join(home, 'storages', 'dsh-torch')
+  fs.mkdirSync(store, { recursive: true })
+  const op = {
+    id: 'op-seeded', phase: 'spawning', at: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    docPath: path.join(store, 'handoffs', 'x.md'), sessionId: 'session-src', title: 'x', pct: 61, tokens: 1,
+    taskId: 'task-seeded', to: 'session-next', runRequestedAt: new Date().toISOString(), notifiedAt: new Date().toISOString(),
+  }
+  fs.writeFileSync(path.join(store, 'state.json'), JSON.stringify({ sessions: { 'session-src': { title: 'x' } }, handoffOps: { 'session-src': op } }, null, 2))
+  const fake = await load({ autoStart: false, dryRun: false, settleMs: 5 }, { home, pressure: 1000 })
+  assert.equal(fake.calls.schedule.filter((c) => c.op === 'create' || c.op === 'run').length, 0)
+  fake.ctx.sessions.list().push({ id: 'session-next' })
+  fake.handlers['agent/status']({ agent: { id: 'someone-else' }, status: 'idle' })
+  await pause(60)
+  const st = diskState(home)
+  assert.equal(fake.calls.schedule.filter((c) => c.op === 'create' || c.op === 'run').length, 0, '重启/对账不派发新的 run/create')
+  assert.ok(st.sessions['session-src'].handedAt)
+  assert.equal(st.sessions['session-src'].handoff.to, 'session-next')
+  assert.ok(eventRows(home).some((e) => e.kind === 'pending-archive' && e.sessionId === 'session-src' && e.to === 'session-next'))
+  assert.deepEqual(fake.calls.archived, ['session-src'], '对账确认后按正常路径归档一次')
+  assert.equal(st.pendingArchives['session-src'], undefined, '已归档就销掉待归档')
+  assert.equal(st.handoffOps['session-src'].phase, 'archived')
+
+  const home2 = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-stuck-'))
+  const store2 = path.join(home2, 'storages', 'dsh-torch')
+  fs.mkdirSync(store2, { recursive: true })
+  fs.writeFileSync(path.join(store2, 'state.json'), JSON.stringify({ sessions: {}, handoffOps: { s: { ...op, id: 'op-stuck', sessionId: 's', to: null, notifiedAt: null } } }, null, 2))
+  const stuck = await load({ autoStart: false, dryRun: false }, { home: home2, pressure: 1000 })
+  await pause(30)
+  const st2 = diskState(home2)
+  assert.equal(stuck.calls.schedule.filter((c) => c.op === 'create' || c.op === 'run').length, 0)
+  assert.equal(st2.handoffOps.s.phase, 'unknown')
+  assert.equal(st2.sessions.s?.handedAt, undefined)
+  assert.ok(eventRows(home2).some((e) => e.kind === 'handoff-stuck'))
+})
+
+test('1.9.0 H-09：peer 原值持久化——原本 off 不碰、auto 还原 auto、原字段缺失删键、跨重载认原值', async () => {
+  const peerFile = (home) => path.join(home, 'storages', 'dsh-peer', 'settings.json')
+  const seedPeer = (home, value) => {
+    fs.mkdirSync(path.dirname(peerFile(home)), { recursive: true })
+    fs.writeFileSync(peerFile(home), JSON.stringify(value), 'utf8')
+  }
+  const existing = { peer_inbox: {} }
+  const offHome = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-peer-off-'))
+  seedPeer(offHome, { handoff: 'off', token: 't1' })
+  const off = await load({ dryRun: true, restoreGraceMs: 25 }, { home: offHome, pressure: 1000, existing })
+  assert.equal(JSON.parse(fs.readFileSync(peerFile(offHome), 'utf8')).handoff, 'off')
+  assert.equal(diskState(offHome).coupling?.peer, undefined, '原本就 off：不记所有权、不认领')
+  for (const d of off.cleanups.reverse()) await d()
+  await pause(70)
+  assert.equal(JSON.parse(fs.readFileSync(peerFile(offHome), 'utf8')).handoff, 'off')
+  assert.ok(!eventRows(offHome).some((e) => e.kind === 'peer-uncoupled'))
+
+  const autoHome = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-peer-auto-'))
+  seedPeer(autoHome, { handoff: 'auto', token: 'keep-me' })
+  const auto = await load({ dryRun: true, restoreGraceMs: 25 }, { home: autoHome, pressure: 1000, existing })
+  assert.equal(JSON.parse(fs.readFileSync(peerFile(autoHome), 'utf8')).handoff, 'off')
+  assert.equal(diskState(autoHome).coupling.peer.original, 'auto')
+  assert.equal(diskState(autoHome).coupling.peer.hadKey, true)
+  for (const d of auto.cleanups.reverse()) await d()
+  await pause(70)
+  const restored = JSON.parse(fs.readFileSync(peerFile(autoHome), 'utf8'))
+  assert.equal(restored.handoff, 'auto')
+  assert.equal(restored.token, 'keep-me', '不该抹掉 peer 的其它字段')
+
+  const reloadHome = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-peer-reload-'))
+  seedPeer(reloadHome, { token: 'no-field' })
+  const a = await load({ dryRun: true, restoreGraceMs: 25 }, { home: reloadHome, pressure: 1000, existing })
+  assert.equal(JSON.parse(fs.readFileSync(peerFile(reloadHome), 'utf8')).handoff, 'off')
+  const bLoaded = await load({ dryRun: true, restoreGraceMs: 25 }, { home: reloadHome, pressure: 1000, existing })
+  assert.equal(diskState(reloadHome).coupling.peer.original, null)
+  assert.equal(diskState(reloadHome).coupling.peer.hadKey, false)
+  for (const d of a.cleanups.reverse()) await d()
+  await pause(70)
+  assert.equal(JSON.parse(fs.readFileSync(peerFile(reloadHome), 'utf8')).handoff, 'off', '旧实例迟到 cleanup：重载不还原')
+  for (const d of bLoaded.cleanups.reverse()) await d()
+  await pause(70)
+  assert.equal(Object.prototype.hasOwnProperty.call(JSON.parse(fs.readFileSync(peerFile(reloadHome), 'utf8')), 'handoff'), false, '原本缺键：还原为删键，不猜 auto')
+})
+
+test('1.9.0 H-11：窗口/阈值校准按会话自属，投影 v2 不借上一会话的分母', async () => {
+  let registered = null
+  const projections = { register: async (def) => { registered = def; return { dispose() {} } } }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-proj-'))
+  const fake = await load({ autoStart: false, dryRun: true, handoffDir: dir, budget: 800_000 }, { pressure: 300_000, projections })
+  await pause(40)
+  assert.ok(registered, '应注册 handoff 投影')
+  assert.equal(registered.stateVersion, 2)
+  let current = { pressureTokens: 300_000, contextWindow: 1_048_576 }
+  const origGet = fake.ctx.get
+  fake.ctx.get = (key) => (key === 'tokenMeter' ? { contextPressure: () => current } : origGet(key))
+  await fake.handlers['agent/turn-stopping']({ agent: fakeAgent('session-A') })
+  current = { pressureTokens: 300_000, contextWindow: 524_288 }
+  await fake.handlers['agent/turn-stopping']({ agent: fakeAgent('session-B') })
+  const feed = (def, id) => def.apply(def.init({ id }), { type: 'assistant/message', data: { usage: { inputTokens: 300_000, cacheReadTokens: 0, cacheWriteTokens: 0 } } })
+  const va = registered.wire.view(feed(registered, 'session-A'))
+  const vb = registered.wire.view(feed(registered, 'session-B'))
+  const vc = registered.wire.view(feed(registered, 'session-C'))
+  assert.deepEqual({ id: va.sessionId, pct: va.pct, level: va.level }, { id: 'session-A', pct: 28.6, level: 'ok' })
+  assert.deepEqual({ id: vb.sessionId, pct: vb.pct, level: vb.level }, { id: 'session-B', pct: 57.2, level: 'hard' })
+  assert.deepEqual({ id: vc.sessionId, pct: vc.pct, level: vc.level }, { id: 'session-C', pct: 37.5, level: 'ok' }, '无校准时用自己的 cfg.budget，不借 B')
+})
+
+test('1.9.0 H-12：模型钉先写 WAL，成功后还原清日志；还原失败重试；崩溃种子可恢复/放弃/孤立', async () => {
+  const journalPath = (home) => path.join(home, 'storages', 'dsh-torch', 'model-pin.json')
+  const gateSeed = (over = {}) => ({
+    token: 'old-token',
+    owner: { pid: 999999, host: os.hostname(), instanceId: 'old', acquiredAt: Date.now() - 5000, expiresAt: Date.now() - 1000 },
+    phase: 'pinned', sessionId: 'session-crashed',
+    prev: { provider: 'deepseek-account', model: 'deepseek-pro', reasoningEffort: 'high' },
+    next: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' },
+    at: new Date().toISOString(), updatedAt: new Date().toISOString(), ...over,
+  })
+  const seedJournal = (home, gate) => {
+    fs.mkdirSync(path.dirname(journalPath(home)), { recursive: true })
+    fs.writeFileSync(journalPath(home), JSON.stringify({ gate, sessions: {}, rev: 1 }, null, 2))
+  }
+  // current==next → 启动恢复 prev
+  const h1 = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-wal1-'))
+  const g1 = gateSeed()
+  seedJournal(h1, g1)
+  const r1 = await load({ dryRun: true }, { home: h1, pressure: 1000, initialModel: g1.next })
+  await pause(60)
+  assert.deepEqual(r1.calls.modelSaves, [g1.prev])
+  assert.equal(JSON.parse(fs.readFileSync(journalPath(h1), 'utf8')).gate, undefined)
+  assert.ok(eventRows(h1).some((e) => e.kind === 'model-restore-recovered'))
+  // current==prev → 只清日志，不再写
+  const h2 = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-wal2-'))
+  const g2 = gateSeed()
+  seedJournal(h2, g2)
+  const r2 = await load({ dryRun: true }, { home: h2, pressure: 1000, initialModel: g2.prev })
+  await pause(50)
+  assert.deepEqual(r2.calls.modelSaves, [])
+  assert.equal(JSON.parse(fs.readFileSync(journalPath(h2), 'utf8')).gate, undefined)
+  assert.ok(eventRows(h2).some((e) => e.kind === 'model-restore-abandoned'))
+  // current 是第三方 → orphaned，不动用户值
+  const h3 = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-wal3-'))
+  const g3 = gateSeed()
+  seedJournal(h3, g3)
+  const third = { provider: 'vendor', model: 'third', reasoningEffort: 'high' }
+  const r3 = await load({ dryRun: true }, { home: h3, pressure: 1000, initialModel: third })
+  await pause(50)
+  assert.deepEqual(r3.calls.modelSaves, [])
+  assert.equal(JSON.parse(fs.readFileSync(journalPath(h3), 'utf8')).gate.phase, 'orphaned')
+  assert.deepEqual(r3.modelState.current, third)
+  // 活 owner 不抢
+  const h4 = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-wal4-'))
+  const live = gateSeed({ token: 'live-token', owner: { pid: process.pid, host: os.hostname(), instanceId: 'live', acquiredAt: Date.now(), expiresAt: Date.now() + 60_000 } })
+  seedJournal(h4, live)
+  const r4 = await load({ dryRun: true }, { home: h4, pressure: 1000, initialModel: live.next })
+  await pause(40)
+  assert.deepEqual(r4.calls.modelSaves, [])
+  assert.equal(JSON.parse(fs.readFileSync(journalPath(h4), 'utf8')).gate.token, 'live-token')
+
+  // 运行时还原第一次失败 → 重试；日志清掉
+  const fake = await load({ dryRun: false, settleMs: 5, model: 'deepseek-flash', modelProvider: 'deepseek-account', reasoningEffort: 'low' }, { pressure: 600_000 })
+  let cur = { ...fake.modelState.current }
+  let failRestore = true
+  const dmSaves = []
+  const origGet = fake.ctx.get
+  const dm = {
+    currentSelection: () => ({ ...cur }),
+    saveSelection: async (next) => {
+      dmSaves.push({ ...next })
+      if (next.reasoningEffort === 'high' && failRestore) { failRestore = false; throw new Error('profile-write-busy') }
+      cur = { ...next }
+    },
+  }
+  fake.ctx.get = (key) => (key === 'agentDefaultModel' ? dm : origGet(key))
+  const out = await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-model') })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  assert.equal(dmSaves.length, 3, '钉一次、还原失败一次、重试成功一次')
+  assert.equal(dmSaves[0].reasoningEffort, 'low')
+  assert.equal(dmSaves[2].reasoningEffort, 'high')
+  assert.deepEqual(cur, fake.modelState.current)
+  assert.equal(JSON.parse(fs.readFileSync(journalPath(fake.home), 'utf8')).gate, undefined)
+  assert.ok(eventRows(fake.home).some((e) => e.kind === 'model-restore-recovered'))
+})
+
+test('1.9.0 H-12 busy：活锁占着模型闸时本轮零 create/run/handedAt/op，force 也不抢', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-modelbusy-'))
+  const store = path.join(home, 'storages', 'dsh-torch')
+  fs.mkdirSync(store, { recursive: true })
+  const gate = {
+    token: 'live-token', phase: 'pinned', sessionId: 'other',
+    owner: { pid: process.pid, host: os.hostname(), instanceId: 'live', acquiredAt: Date.now(), expiresAt: Date.now() + 60_000 },
+    prev: { provider: 'strange', model: 'a', reasoningEffort: 'high' }, next: { provider: 'strange', model: 'b', reasoningEffort: 'high' }, at: new Date().toISOString(),
+  }
+  fs.writeFileSync(path.join(store, 'model-pin.json'), JSON.stringify({ gate, sessions: {}, rev: 1 }, null, 2))
+  const fake = await load({ dryRun: false, autoStart: false, model: 'deepseek-flash', modelProvider: 'deepseek-account', reasoningEffort: 'low' }, { home, pressure: 600_000, initialModel: { provider: 'deepseek-account', model: 'deepseek-pro', reasoningEffort: 'high' } })
+  await pause(30)
+  const out = await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-busy') })
+  assert.equal(out.ok, false)
+  assert.equal(out.code, 'model-pin-busy')
+  assert.equal(fake.calls.schedule.filter((c) => c.op === 'create' || c.op === 'run').length, 0)
+  assert.deepEqual(fake.calls.modelSaves, [])
+  const st = diskState(home)
+  assert.equal(st.sessions?.['session-busy']?.handedAt, undefined)
+  assert.equal(st.handoffOps?.['session-busy'], undefined)
+  assert.equal(st.pendingArchives?.['session-busy'], undefined)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(store, 'model-pin.json'), 'utf8')).gate.token, 'live-token')
+  assert.ok(eventRows(home).some((e) => e.kind === 'model-pin-busy'))
+})
+
+test('1.9.0 L-01 集成：配了 roomRoot 但 cwd 未知 → 不写房主目录也不落 STORE_DIR 兜底，零副作用', async () => {
+  const houseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-190-house-'))
+  const fake = await load(
+    { autoStart: false, dryRun: false, handoffDir: houseDir, roomRoot: houseDir, settleMs: 5 },
+    { pressure: 600_000 },
+  )
+  const out = await fake.calls.defs.find((d) => d.name === 'handoff_now').execute({ force: true }, { agent: fakeAgent('session-unknown', '   ') })
+  assert.equal(out.ok, false)
+  assert.equal(out.stage, 'room')
+  assert.equal(out.code, 'unknown-cwd')
+  assert.equal(docs(houseDir).length, 0, '不能写进房主 handoffDir')
+  const fallback = path.join(fake.home, 'storages', 'dsh-torch', 'handoffs')
+  assert.equal(fs.existsSync(fallback) ? docs(fallback).length : 0, 0, '也不能回退到插件 STORE_DIR/handoffs')
+  assert.equal(fake.calls.schedule.length, 0)
+  assert.equal(fake.calls.permissions.length, 0)
+  assert.equal(fake.calls.archived.length, 0)
+  assert.equal(diskState(fake.home).sessions?.['session-unknown'], undefined)
+  assert.equal(eventRows(fake.home).filter((e) => e.kind === 'handoff').length, 0)
+})
+
+test('1.9.0 L-02：证据缺失/坏 JSON/hard/错会话/重复都让断言助手抛错（防假绿自校验）', () => {
+  const good = { kind: 'handoff', level: 'unknown', basis: '', sessionId: 's-good', docPath: '/tmp/x.md' }
+  const txt = (...rows) => rows.map((r) => (typeof r === 'string' ? r : JSON.stringify(r))).join('\n')
+  assert.doesNotThrow(() => assertHandoffUnknown(txt(good), 's-good', '/tmp/x.md'))
+  assert.throws(() => assertHandoffUnknown('', 's-good', '/tmp/x.md'), /恰好一条/)
+  assert.throws(() => assertHandoffUnknown(txt('{not json'), 's-good', '/tmp/x.md'), /坏 JSON/)
+  assert.throws(() => assertHandoffUnknown(txt({ ...good, level: 'hard' }), 's-good', '/tmp/x.md'), /unknown/)
+  assert.throws(() => assertHandoffUnknown(txt({ ...good, sessionId: 'someone-else' }), 's-good', '/tmp/x.md'), /恰好一条/)
+  assert.throws(() => assertHandoffUnknown(txt(good, good), 's-good', '/tmp/x.md'), /恰好一条/)
 })

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { decide, percentOf, buildHandoffDoc, buildSuccessorPrompt, planSteps, DEFAULTS } from '../lib/decide.js'
+import { decide, judgePressure, ratioOf, percentOf, buildHandoffDoc, buildSuccessorPrompt, planSteps, DEFAULTS } from '../lib/decide.js'
 
 test('百分数：pressure ÷ 预算，一位小数', () => {
   assert.equal(percentOf({ pressureTokens: 325_000 }, 500_000), 65)
@@ -24,6 +24,21 @@ test('三档边界：49.9 不是提醒，50 是提醒，54.9 还是提醒，55 �
 test('阈值可配：换成 50 / 60 立刻生效', () => {
   assert.equal(decide(55, { warnPercent: 50, hardPercent: 60 }).level, 'warn')
   assert.equal(decide(61, { warnPercent: 50, hardPercent: 60 }).level, 'hard')
+})
+
+test('L-05：判级用未舍入比例，一位小数只展示（50/55 精确边界）', () => {
+  const at = (tokens, thresholds) => judgePressure({ pressureTokens: tokens }, 500_000, thresholds)
+  assert.equal(ratioOf({ pressureTokens: 274_999 }, 500_000), 274_999 / 500_000)
+  assert.equal(at(249_999).level, 'ok')
+  assert.equal(at(250_000).level, 'warn')
+  assert.equal(at(274_999).level, 'warn')
+  assert.equal(at(274_999).pct, 55) // 显示可以四舍五入成 55.0，但档位仍是 warn
+  assert.equal(at(275_000).level, 'hard')
+  assert.equal(at(275_000).pct, 55)
+  assert.equal(at(350_000, { warnPercent: 50, hardPercent: 60 }).level, 'hard')
+  assert.equal(at(299_999, { warnPercent: 50, hardPercent: 60 }).level, 'warn')
+  assert.equal(at(300_000, { warnPercent: 50, hardPercent: 60 }).level, 'hard')
+  assert.equal(judgePressure(null, 500_000).level, 'unknown')
 })
 
 test('交接文档带得动四样硬信息：旧会话、上下文、预设权限、上一轮原文', () => {

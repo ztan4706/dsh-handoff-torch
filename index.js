@@ -13,11 +13,11 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { randomBytes } from 'node:crypto'
 
 import {
   DEFAULTS,
-  percentOf,
-  decide,
+  judgePressure,
   buildHandoffDoc,
   buildSuccessorPrompt,
   planSteps,
@@ -27,13 +27,22 @@ import { buildChains, positionInChain, relinkHandoff } from './lib/chains.js'
 import { bucketFor, docDirFor } from './lib/rooms.js'
 // 1.7.0（CAPA-006）：coupling 生命周期判定——重载不是卸载
 import { COUPLE_DEFAULTS, decideRestore, lineLabel, newInstanceId, normalizeLevel } from './lib/couple.js'
+import { StateStore } from './lib/state.js'
 
 // 状态栏那个「handoff xx%」：把一个投影（wire.view）送到浏览器，客户端直接读，不自己折事件。
 // 口径：只认 provider 在 assistant/message 里报的 usage.inputTokens（= 上一次请求的 prompt 大小），
 // 和 turn-stopping 时 tokenMeter 量的是同一来源，差别只在两次请求之间的新增内容。
 async function registerPressureProjection(ctx, cfg, log, read) {
-  // read() 由 apply 里给：{ window, warn, hard } 三个现取值——它们会跟着「当前会话所在的链」变。
-  const now = () => (typeof read === 'function' ? read() : { window: cfg.budget, warn: cfg.warnPercent, hard: cfg.hardPercent })
+  // 1.9.0 / H-11：read(sessionId) 只返回**这个会话自己**的校准值。
+  // 以前三个全局缓存会拿「机器上最后跑过的会话」的窗口/阈值来算别人的角标。
+  const now = (sessionId) => {
+    try {
+      const got = typeof read === 'function' ? read(String(sessionId || '')) : null
+      return got && typeof got === 'object' ? got : {}
+    } catch {
+      return {}
+    }
+  }
   let svc = null
   try {
     svc = ctx.get?.('sessionProjections') ?? null
@@ -45,42 +54,65 @@ async function registerPressureProjection(ctx, cfg, log, read) {
     return null
   }
   const { z } = await import('zod')
-  const stateSchema = z.object({ tokens: z.number().int().nonnegative() })
+  const stateSchema = z.object({
+    tokens: z.number().int().nonnegative(),
+    sessionId: z.string().optional(),
+    window: z.number().positive().optional(),
+  })
   const viewSchema = z.object({
     tokens: z.number(),
     pct: z.number(),
     level: z.enum(['ok', 'warn', 'hard']),
+    sessionId: z.string(),
   })
   const handle = await svc.register({
     key: 'handoff',
-    stateVersion: 1,
+    // v1 只有 tokens、没有会话身份：不拿它给任何会话推断分母。版本升到 2 让宿主重折。
+    stateVersion: 2,
     stateSchema,
-    init: () => ({ tokens: 0 }),
+    init: (header) => ({
+      tokens: 0,
+      sessionId: String(header?.id || header?.sessionId || header?.session?.id || ''),
+    }),
     apply: (state, event) => {
-      if (event?.type !== 'assistant/message') return state
+      const data = event?.data || {}
+      // 若宿主事件里带了本会话的窗口，就只记在这个会话自己的 state 上。
+      const seenWindow = Number(
+        data?.contextWindow ?? data?.contextPressure?.contextWindow ?? data?.usage?.contextWindow ?? 0,
+      )
+      let next = state
+      if (Number.isFinite(seenWindow) && seenWindow > 0 && seenWindow !== state.window) {
+        next = { ...next, window: seenWindow }
+      }
+      if (event?.type !== 'assistant/message') return next
       // DeepSeek 把命中缓存的那段记在 cacheReadTokens 里，inputTokens 只剩没命中的几个百；
       // 只读 inputTokens 会永远是 0%（2026-12-01 实测：input 207 / cacheRead 420,608）。
-      const usage = event?.data?.usage || {}
+      const usage = data?.usage || {}
       const tokens =
         Number(usage.inputTokens || 0) +
         Number(usage.cacheReadTokens || 0) +
         Number(usage.cacheWriteTokens || 0)
-      if (!(tokens > 0) || tokens === state.tokens) return state
-      return { tokens }
+      if (!(tokens > 0) || tokens === next.tokens) return next
+      return { ...next, tokens }
     },
     wire: {
       summary: false,
       viewSchema,
       view: (state) => {
-        const cur = now() || {}
-        const pct = Math.round((state.tokens / (Number(cur.window) || cfg.budget)) * 1000) / 10
-        const level = pct >= (Number(cur.hard) || cfg.hardPercent) ? 'hard' : pct >= (Number(cur.warn) || cfg.warnPercent) ? 'warn' : 'ok'
-        return { tokens: state.tokens, pct, level }
+        const sid = String(state.sessionId || '')
+        const cur = now(sid)
+        const denom = Number(state.window) || Number(cur.window) || cfg.budget
+        const raw = (state.tokens / denom) * 100
+        const pct = Math.round((state.tokens / denom) * 1000) / 10
+        const hard = Number(cur.hard) || cfg.hardPercent
+        const warn = Number(cur.warn) || cfg.warnPercent
+        // 与 L-05 同口径：档位吃未舍入比例，pct 只展示。
+        const level = raw >= hard ? 'hard' : raw >= warn ? 'warn' : 'ok'
+        return { tokens: state.tokens, pct, level, sessionId: sid }
       },
     },
   })
-  const first = now() || {}
-  log(`状态栏投影 handoff 已注册（分母 窗口 ${Number(first.window) || cfg.budget} / 硬线 ${Number(first.hard) || cfg.hardPercent}%）`)
+  log(`状态栏投影 handoff 已注册（v2 按会话；缺该校准时分母回退 ${cfg.budget}）`)
   return handle
 }
 
@@ -185,6 +217,10 @@ export function apply(ctx, config = {}) {
     // 继承读的是源会话自己的 modelSelection（pending → 最近请求 → 建会话 options），
     // 每条链照自己的模型换代，不用为每条链改配置。inheritModel:false 才退回「跟当时的全局默认」。
     inheritModel: config.inheritModel !== false,
+    // 1.9.0 / H-12：只借全局默认时，最多为等一个明确的后继 id 按着模型闸多久；到点必须还原。
+    modelPinMaxMs: Number(config.modelPinMaxMs) > 0 ? Number(config.modelPinMaxMs) : 30_000,
+    // model-pin.json 里 owner 的租约；活进程可在周期巡检里续，过期才允许别的实例接管恢复。
+    modelPinLeaseMs: Number(config.modelPinLeaseMs) > 0 ? Number(config.modelPinLeaseMs) : 60_000,
     // 会话登记表是可选的：不配就不在 prompt 里提这一句。
     registryPath: String(config.registryPath || ''),
     // 接班时「先读什么」由每个项目自己说（空 = 通用说法）。
@@ -245,117 +281,375 @@ export function apply(ctx, config = {}) {
 
   if (MIGRATED_FILES) log(`改名搬家：从 storages/dsh-handoff 搬了 ${MIGRATED_FILES} 个文件过来`)
 
-  // 1.5.5：state.json 解析失败不再静默清零。先把它改名留档，再从头开始——
-  // 否则下一次 persist 会把损坏的原文件整份盖掉（链路史 / titles / pendingArchives 全没）。
-  function readJsonWithBackup(file, fallback) {
-    let text
-    try {
-      text = fs.readFileSync(file, 'utf8')
-    } catch {
-      return fallback
-    }
-    try {
-      return JSON.parse(text)
-    } catch (err) {
-      const bad = `${file}.corrupt-${Date.now()}`
-      try {
-        fs.renameSync(file, bad)
-        warn(`解析失败，原文件已备份到 ${bad}：` + err.message)
-      } catch {
-        warn('解析失败，且备份原文件也失败：' + err.message)
-      }
-      return fallback
+  // 1.9.0 / H-01：状态只有一个写口。所有写都走 StateStore.update(mutator)：
+  // 先拿租约锁，锁内重读盘、改新鲜 draft、rev+1、已验证原子写。state 只是最近一次提交的只读缓存，
+  // 任何地方都不许直接改 state/row 后指望它落盘。
+  const STATE_INSTANCE_ID = newInstanceId()
+  const stateStore = new StateStore({
+    file: STATE_FILE,
+    instanceId: STATE_INSTANCE_ID,
+    onWarn: (message) => warn(message),
+  })
+  // H-12：模型钉的独立 WAL/租约锁（不塞进 state 的大事务里，避免跨 await 持状态锁）。
+  // StateStore 只用来给它提供同一套「锁内重读→CAS→原子写」；文件里多出的 sessions/rev 是事务壳字段。
+  const modelJournal = new StateStore({
+    file: path.join(STORE_DIR, 'model-pin.json'),
+    instanceId: STATE_INSTANCE_ID,
+    onWarn: (message) => warn(message),
+  })
+  try {
+    modelJournal.load()
+  } catch (err) {
+    warn('读 model-pin.json 失败，模型闸按无日志启动：' + err.message)
+  }
+  let state = stateStore.load()
+  // 旧配置的集合字段只在内存里补齐，下一次事务会在新鲜 draft 上再确保（不为了填空题多写一次盘）。
+  if (!state.sessions) state.sessions = {}
+  if (!state.chainSettings) state.chainSettings = {}
+  if (!state.pendingArchives) state.pendingArchives = {}
+  if (!state.spawned) state.spawned = {}
+  if (!state.handoffOps) state.handoffOps = {}
+
+  function commit(mutator, { strict = false } = {}) {
+    const result = stateStore.update(mutator, { strict })
+    // flush 可能已提交了前面的补丁但总体返回 false；committed 以 store 为准，不只看 result.ok。
+    state = stateStore.getSnapshot()
+    return result
+  }
+  function flushState() {
+    const result = stateStore.flush()
+    state = stateStore.getSnapshot()
+    return result
+  }
+  function stateHealth() {
+    return stateStore.health()
+  }
+  // 1.9.0 / H-11：窗口与阈值校准按会话自己存。
+  // 旧版三个「机器上最后一次看到的值」会让 A 会话的 1M 窗口算到 B 会话的 128k 头上。
+  const sessionCal = new Map()
+  function rememberSessionCal(sessionId, windowTokens, warnPercent, hardPercent, chainId) {
+    const id = String(sessionId || '')
+    if (!id) return
+    const prev = sessionCal.get(id) || {}
+    if (sessionCal.has(id)) sessionCal.delete(id)
+    sessionCal.set(id, {
+      window: Number(windowTokens) > 0 ? Number(windowTokens) : Number(prev.window) || 0,
+      warnPercent: Number.isFinite(Number(warnPercent)) ? Number(warnPercent) : Number(prev.warnPercent),
+      hardPercent: Number.isFinite(Number(hardPercent)) ? Number(hardPercent) : Number(prev.hardPercent),
+      chainId: String(chainId || prev.chainId || id),
+      at: Date.now(),
+    })
+    while (sessionCal.size > 200) sessionCal.delete(sessionCal.keys().next().value)
+  }
+  function calibrationFor(sessionId) {
+    const id = String(sessionId || '')
+    const c = sessionCal.get(id)
+    const d = defaultsNow()
+    return {
+      sessionId: id,
+      window: Number(c?.window) || windowOf(id) || cfg.budget,
+      warn: Number.isFinite(Number(c?.warnPercent)) ? Number(c.warnPercent) : d.warnPercent,
+      hard: Number.isFinite(Number(c?.hardPercent)) ? Number(c.hardPercent) : d.hardPercent,
+      chainId: c?.chainId || '',
     }
   }
-
-  const state = readJsonWithBackup(STATE_FILE, { sessions: {} })
-  if (!state.sessions || typeof state.sessions !== 'object') state.sessions = {}
-  // 每条链自己的交接阈值（0.4.3）：{ [chainId]: { warnPercent, hardPercent, updatedAt } }
-  // 没设过的链用 cordis.patch.yml 里的全局值——默认就是 55 / 60（窗口口径）。
-  if (!state.chainSettings || typeof state.chainSettings !== 'object') state.chainSettings = {}
-  // 1.0.1：等这一轮结束后再归档的名单：{ [oldSessionId]: { to, at, docPath, deadline } }
-  if (!state.pendingArchives || typeof state.pendingArchives !== 'object') state.pendingArchives = {}
-  // 1.6.0：哪些会话是 torch 自己起的接班（{ [id]: { at, t, renamed } }）。
-  // 它们接手后会把名字补成源会话的标题——那是交接的一部分，不算「用户改名」，
-  // 不该在链路里留一条改名记录（2026-12-11 房东点出来的）。
-  if (!state.spawned || typeof state.spawned !== 'object') state.spawned = {}
-  // 分母统一成物理窗口：读到 contextWindow 之前先记最近一次的值，
-  // 状态栏投影没有 agent 可问，只能吃这个缓存。
-  let lastWindowTokens = 0
-  let lastWarnPercent = cfg.warnPercent
-  let lastHardPercent = cfg.hardPercent
   const recent = []
+  // 1.9.0 / F-01：单调序号给客户端当游标；/focus-trace 只放内存，仅验收排错，不落盘、不是常态接口。
+  let focusSeq = 0
+  const focusTrace = []
   // 最近一次看到的 agent 状态（agent/status 事件喂）：idle / running。
   // 拿它判断「旧会话这一轮说完了没有」；没记录过时再看它还在不在活列表里。
   const agentStatus = new Map()
 
-  function persist() {
-    try {
-      fs.mkdirSync(STORE_DIR, { recursive: true })
-      withStateLock(() => writeJsonAtomic(STATE_FILE, state))
-    } catch (err) {
-      warn('state 写盘失败：' + err.message)
-    }
-  }
-
   /**
-   * 1.5.7：desktop / web / headless 可能共用同一个 DSH_HOME。
-   * 两个进程同时整份覆盖 state.json 会互相抹掉链路史，所以写前拿一把锁文件；
-   * 拿不到就跳过这一次（下一次收尾还会写），锁超过 15 秒当残留清掉。
+   * 1.9.0 / H-03 的底层：同目录随机临时名、wx 独占创建、fsync、rename、回读校验。
+   * 不再用可预测的 `<file>.tmp-<pid>`；mode 0o600 在 POSIX 生效，Windows 不以它冒充 ACL。
    */
-  let lockWarned = false
-  function withStateLock(write) {
-    const lock = `${STATE_FILE}.lock`
+  function writeTextAtomic(file, text, { syncDir = true } = {}) {
+    const tmp = `${file}.tmp-${process.pid}-${randomBytes(12).toString('hex')}`
+    const buf = Buffer.from(String(text), 'utf8')
     let fd
+    let renamed = false
     try {
-      fd = fs.openSync(lock, 'wx')
-      fs.writeSync(fd, String(process.pid))
-    } catch {
-      try {
-        const st = fs.statSync(lock)
-        if (Date.now() - st.mtimeMs > 15_000) {
-          fs.unlinkSync(lock)
-          return withStateLock(write)
+      fd = fs.openSync(tmp, 'wx', 0o600)
+      let offset = 0
+      while (offset < buf.length) offset += fs.writeSync(fd, buf, offset, buf.length - offset)
+      fs.fsyncSync(fd)
+      fs.closeSync(fd)
+      fd = undefined
+      fs.renameSync(tmp, file)
+      renamed = true
+      if (syncDir && process.platform !== 'win32') {
+        try {
+          const dfd = fs.openSync(path.dirname(file), 'r')
+          try {
+            fs.fsyncSync(dfd)
+          } finally {
+            fs.closeSync(dfd)
+          }
+        } catch {
+          /* 目录 fsync 尽力 */
         }
-      } catch {
-        /* 锁没了 / 查不到：下面走跳过 */
       }
-      if (!lockWarned) {
-        lockWarned = true
-        warn('另一个 DSH 实例正在写 state.json，本次先跳过落盘')
-      }
-      return false
-    }
-    try {
-      write()
-      return true
+      const back = fs.readFileSync(file)
+      if (!back.equals(buf)) throw new Error(`回读校验失败：${file} 写入内容与磁盘不一致`)
     } finally {
-      try {
-        fs.closeSync(fd)
-      } catch {
-        /* ignore */
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd)
+        } catch {
+          /* ignore */
+        }
       }
-      try {
-        fs.unlinkSync(lock)
-      } catch {
-        /* ignore */
+      if (!renamed) {
+        try {
+          fs.unlinkSync(tmp)
+        } catch {
+          /* ignore */
+        }
       }
     }
   }
 
-  /**
-   * 1.5.1：写盘先落同目录临时文件，再 rename 覆盖。
-   * 直接覆盖时进程被杀会留下半个 JSON，下次启动整份状态都读不回来。
-   * mode 0o600：状态里有会话标题、链路和阈值，POSIX 上不该给同机别人读。
-   */
   function writeJsonAtomic(file, value) {
     writeTextAtomic(file, JSON.stringify(value, null, 2) + '\n')
   }
 
-  function writeTextAtomic(file, text) {
-    const tmp = `${file}.tmp-${process.pid}`
-    fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 })
-    fs.renameSync(tmp, file)
+  // ---------------------------------------------------------------- H-12 模型闸 WAL
+  function sameSelection(a, b) {
+    if (!a || !b) return false
+    return (
+      String(a.provider || '') === String(b.provider || '') &&
+      String(a.model || '') === String(b.model || '') &&
+      String(a.reasoningEffort || '') === String(b.reasoningEffort || '')
+    )
+  }
+
+  function modelGateStatus() {
+    try {
+      modelJournal.load()
+      const g = modelJournal.getSnapshot()?.gate
+      if (!g) return null
+      return {
+        phase: String(g.phase || ''),
+        sessionId: String(g.sessionId || ''),
+        ownerPid: Number(g.owner?.pid || 0),
+        expiresAt: Number(g.owner?.expiresAt || 0),
+        from: g.prev ? { provider: g.prev.provider, model: g.prev.model } : null,
+        to: g.next ? { provider: g.next.provider, model: g.next.model } : null,
+        orphanedAt: g.orphanedAt || null,
+        error: g.error || null,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  function clearModelGate(token) {
+    try {
+      modelJournal.update((d) => {
+        if (d.gate?.token === token) delete d.gate
+      }, { strict: true })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async function acquireModelPin(sessionId, modelWanted) {
+    if (!modelWanted) return { ok: true, pin: null }
+    if (!modelJournal.getSnapshot().gate) {
+      // 每次拿闸前重读盘，别让别的进程刚写的 gate 被本地缓存遮住。
+      try {
+        modelJournal.load()
+      } catch (err) {
+        warn('读 model-pin.json 失败：' + err.message)
+      }
+    }
+    const dm = ctx.get?.('agentDefaultModel')
+    if (!dm || typeof dm.currentSelection !== 'function' || typeof dm.saveSelection !== 'function') {
+      warn('配了交接模型，但拿不到 agentDefaultModel —— 这一棒按当时的默认值起')
+      return { ok: true, pin: null }
+    }
+    let prev
+    try {
+      prev = dm.currentSelection()
+    } catch (err) {
+      warn('读全局默认模型失败，这一棒不钉：' + err.message)
+      return { ok: true, pin: null }
+    }
+    let next
+    if (modelWanted.mode === 'inherit') {
+      next = { provider: modelWanted.provider, model: modelWanted.model }
+      if (modelWanted.reasoningEffort) next.reasoningEffort = modelWanted.reasoningEffort
+    } else {
+      next = { ...prev }
+      if (modelWanted.model) next.model = modelWanted.model
+      if (modelWanted.provider) next.provider = modelWanted.provider
+      if (modelWanted.reasoningEffort) next.reasoningEffort = modelWanted.reasoningEffort
+    }
+    if (sameSelection(prev, next)) {
+      event({ kind: 'model-skip', sessionId, mode: modelWanted.mode, selection: { ...prev } })
+      return { ok: true, pin: null }
+    }
+    const token = randomBytes(16).toString('hex')
+    const now = Date.now()
+    let blockedBy = ''
+    const claimed = modelJournal.update((d) => {
+      const cur = d.gate
+      if (cur?.phase === 'orphaned') {
+        blockedBy = 'orphaned'
+        throw new Error('MODEL_PIN_ORPHANED')
+      }
+      if (cur?.owner && Number(cur.owner.expiresAt) > now) {
+        blockedBy = 'busy'
+        throw new Error('MODEL_PIN_BUSY')
+      }
+      // 先落意图，再碰全局默认；这一刻起就算进程被杀，下个实例也能从日志恢复。
+      d.gate = {
+        token,
+        owner: { pid: process.pid, host: os.hostname(), instanceId: STATE_INSTANCE_ID, acquiredAt: now, expiresAt: now + cfg.modelPinLeaseMs },
+        phase: 'intent',
+        prev,
+        next,
+        sessionId,
+        at: iso(),
+        updatedAt: iso(),
+        error: null,
+      }
+    }, { strict: true })
+    if (!claimed.ok) {
+      const code = blockedBy === 'orphaned' ? 'model-pin-orphaned' : blockedBy === 'busy' ? 'model-pin-busy' : 'model-pin-journal-failed'
+      event({ kind: code, sessionId })
+      return { ok: false, code, error: claimed.error || code }
+    }
+    try {
+      await dm.saveSelection(next)
+    } catch (err) {
+      clearModelGate(token)
+      event({ kind: 'error', where: 'model-pin', sessionId, message: String(err.message || err) })
+      warn('钉交接模型失败（这一棒按默认值起）：' + err.message)
+      return { ok: true, pin: null }
+    }
+    modelJournal.update((d) => {
+      if (d.gate?.token !== token) return
+      d.gate.phase = 'pinned'
+      d.gate.updatedAt = iso()
+      d.gate.owner.expiresAt = Date.now() + cfg.modelPinLeaseMs
+    }, { strict: true })
+    event({ kind: 'model-pin', sessionId, from: prev, to: next, mode: modelWanted.mode })
+    return { ok: true, pin: { token, prev, next, dm } }
+  }
+
+  async function restoreModelPinOnce(pin, attempt = 1) {
+    const { token, prev, next, dm } = pin
+    let current
+    try {
+      current = dm.currentSelection()
+    } catch (err) {
+      current = null
+    }
+    if (!sameSelection(current, next)) {
+      event({ kind: 'model-restore-skip', sessionId: pin.sessionId, pinned: next, current })
+      warn('起棒期间全局默认被改过，不覆盖：默认留在 ' + JSON.stringify(current))
+      clearModelGate(token)
+      return { ok: true, skipped: true }
+    }
+    try {
+      await dm.saveSelection(prev)
+      const back = dm.currentSelection?.()
+      if (back && !sameSelection(back, prev)) throw new Error('回读的默认值与要还原的 prev 不一致')
+      event({ kind: attempt > 1 ? 'model-restore-recovered' : 'model-restore', sessionId: pin.sessionId, to: prev, ...(attempt > 1 ? { recovered: true } : {}) })
+      clearModelGate(token)
+      return { ok: true }
+    } catch (err) {
+      try {
+        modelJournal.update((d) => {
+          if (d.gate?.token !== token) return
+          d.gate.phase = 'restore-pending'
+          d.gate.error = String(err.message || err)
+          d.gate.updatedAt = iso()
+          d.gate.owner.expiresAt = Date.now() + cfg.modelPinLeaseMs
+        }, { strict: true })
+      } catch {
+        /* gate 留在日志里，下个恢复周期还会看见 */
+      }
+      event({ kind: 'error', where: 'model-restore', sessionId: pin.sessionId, attempt, message: String(err.message || err) })
+      warn(`还原默认模型失败（第 ${attempt} 次），留 restore-pending：` + err.message)
+      return { ok: false, error: String(err.message || err) }
+    }
+  }
+
+  async function releaseModelPin(pin) {
+    if (!pin) return { ok: true, skipped: true }
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const got = await restoreModelPinOnce(pin, attempt)
+      if (got.ok) return got
+      if (attempt < 3) await sleep(100 * attempt)
+    }
+    return { ok: false }
+  }
+
+  /** 启动/周期恢复：只有租约过期（或 owner 已死）才接管，绝不抢一个活着的锁。 */
+  async function recoverModelGate() {
+    let disk
+    try {
+      disk = modelJournal.load()
+    } catch (err) {
+      warn('读 model-pin.json 恢复失败：' + err.message)
+      return { ok: false }
+    }
+    const g = disk?.gate
+    if (!g?.token) return { ok: true, idle: true }
+    const now = Date.now()
+    if (Number(g.owner?.expiresAt) > now && g.phase !== 'orphaned') {
+      // 活 owner 的 pinned/restore-pending 由它自己负责；恢复周期不抢。
+      return { ok: true, ownerAlive: true }
+    }
+    if (g.phase === 'orphaned') return { ok: true, orphaned: true }
+    const dm = ctx.get?.('agentDefaultModel')
+    if (!dm || typeof dm.currentSelection !== 'function' || typeof dm.saveSelection !== 'function') {
+      warn('模型闸恢复：拿不到 agentDefaultModel，保留日志等有服务的实例')
+      return { ok: false, code: 'no-model-service' }
+    }
+    const recToken = randomBytes(16).toString('hex')
+    let won = false
+    const claimed = modelJournal.update((d) => {
+      const cur = d.gate
+      if (!cur || cur.token !== g.token) throw new Error('GATE_CHANGED')
+      if (Number(cur.owner?.expiresAt) > now) throw new Error('GATE_ALIVE')
+      d.gate.token = recToken
+      d.gate.owner = { pid: process.pid, host: os.hostname(), instanceId: STATE_INSTANCE_ID, acquiredAt: now, expiresAt: now + cfg.modelPinLeaseMs }
+      d.gate.phase = 'recovering'
+      d.gate.updatedAt = iso()
+      won = true
+    }, { strict: true })
+    if (!claimed.ok || !won) return { ok: false, code: claimed.code || 'NOT_CLAIMED' }
+    let current
+    try {
+      current = dm.currentSelection()
+    } catch (err) {
+      current = null
+    }
+    if (sameSelection(current, g.next)) {
+      void restoreModelPinOnce({ token: recToken, prev: g.prev, next: g.next, dm, sessionId: g.sessionId }, 2)
+      return { ok: true, action: 'restoring' }
+    }
+    if (sameSelection(current, g.prev)) {
+      clearModelGate(recToken)
+      event({ kind: 'model-restore-abandoned', sessionId: g.sessionId, reason: '当前已是 prev，钉住未生效或已还原' })
+      return { ok: true, action: 'abandoned' }
+    }
+    modelJournal.update((d) => {
+      if (d.gate?.token !== recToken) return
+      d.gate.phase = 'orphaned'
+      d.gate.orphanedAt = iso()
+      d.gate.current = current
+      d.gate.error = '当前默认是第三方值，恢复不覆盖'
+    }, { strict: true })
+    event({ kind: 'model-restore-orphaned', sessionId: g.sessionId, current })
+    warn(`模型闸恢复：当前默认既不是钉值也不是原值，保留用户值并标 orphaned`)
+    return { ok: true, action: 'orphaned' }
   }
 
   // 面板接口的键来自请求体：别让 "__proto__" / "constructor" 这类键钻进 state 或 notes。
@@ -378,11 +672,9 @@ export function apply(ctx, config = {}) {
     return { warnPercent: cfg.warnPercent, hardPercent: cfg.hardPercent }
   }
 
-  lastWarnPercent = defaultsNow().warnPercent
-  lastHardPercent = defaultsNow().hardPercent
-
   function event(row) {
-    const rec = { at: iso(), ...row }
+    focusSeq += 1
+    const rec = { at: iso(), ...row, seq: focusSeq }
     recent.push(rec)
     while (recent.length > 20) recent.shift()
     try {
@@ -498,18 +790,24 @@ export function apply(ctx, config = {}) {
       const to = state.sessions?.[id]?.handoff?.to
       if (to) keep.add(String(to))
     }
-    const removedIds = []
-    for (const id of Object.keys(state.sessions)) {
-      if (keep.has(id)) continue
-      delete state.sessions[id]
-      if (state.pendingArchives) delete state.pendingArchives[id]
-      removedIds.push(id)
-    }
-    for (const id of Object.keys(state.titles || {})) if (!keep.has(id)) delete state.titles[id]
-    for (const id of Object.keys(state.chainSettings || {})) if (!keep.has(id)) delete state.chainSettings[id]
-    if (removedIds.length) {
-      persist()
-      log(`state 裁剪：移除 ${removedIds.length} 个旧会话（保留最近 ${cap} 条链）：${removedIds.join(', ')}`)
+    const removedIds = Object.keys(state.sessions).filter((id) => !keep.has(id))
+    const removedTitles = Object.keys(state.titles || {}).filter((id) => !keep.has(id))
+    const removedSettings = Object.keys(state.chainSettings || {}).filter((id) => !keep.has(id))
+    if (removedIds.length || removedTitles.length || removedSettings.length) {
+      const saved = commit((d) => {
+        if (!d.sessions) d.sessions = {}
+        for (const id of removedIds) {
+          delete d.sessions[id]
+          if (d.pendingArchives) delete d.pendingArchives[id]
+        }
+        for (const id of removedTitles) if (d.titles) delete d.titles[id]
+        for (const id of removedSettings) if (d.chainSettings) delete d.chainSettings[id]
+      })
+      if (removedIds.length && saved.ok) {
+        log(`state 裁剪：移除 ${removedIds.length} 个旧会话（保留最近 ${cap} 条链）：${removedIds.join(', ')}`)
+      } else if (removedIds.length) {
+        warn(`state 裁剪暂未落盘（${saved.code}），已进补丁队列：将移除 ${removedIds.length} 个旧会话`)
+      }
     }
   }
 
@@ -521,10 +819,9 @@ export function apply(ctx, config = {}) {
   const PEER_SETTINGS = path.join(DSH_HOME, 'storages', 'dsh-peer', 'settings.json')
   const coupling = { peerPresent: false, peerHandoff: null, file: PEER_SETTINGS, error: null }
   let couplingTouched = false
-  // 1.5.4：记住我们改之前 peer 自己的值，卸载时还原它，而不是一律写 auto。
-  let peerPrevHandoff
   // 1.7.0（CAPA-006）：本实例 id 与宽限期。判据必须是 id——重载窗口只有几十毫秒，时间戳会撞。
-  const COUPLE_INSTANCE_ID = newInstanceId()
+  // 1.9.0 / H-09：与状态事务共用实例 id；peer 的原值落进 coupling.peer，不再只活在内存里。
+  const COUPLE_INSTANCE_ID = STATE_INSTANCE_ID
   const restoreGraceMs = Number(cfg.restoreGraceMs) > 0
     ? Number(cfg.restoreGraceMs)
     : COUPLE_DEFAULTS.restoreGraceMs
@@ -537,7 +834,7 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function writePeerHandoff(value) {
+  function readPeerSettings() {
     // 解析失败就别动它：这份文件里有 peer 的 peers 列表和 token，
     // 以前当成空对象覆盖会把他们整份抹掉。
     let read
@@ -550,19 +847,83 @@ export function apply(ctx, config = {}) {
     if (!read.ok) {
       coupling.error = 'dsh-peer/settings.json 解析失败，没敢改它'
       warn(coupling.error + '：' + (read.error?.message || read.error))
-      return false
+      return { ok: false, error: coupling.error }
     }
     let cur = read.value || {}
     if (typeof cur !== 'object' || Array.isArray(cur)) cur = {}
-    if (cur.handoff === value) return false
-    if (value === 'off' && peerPrevHandoff === undefined) {
-      peerPrevHandoff = String(cur.handoff ?? 'auto')
-    }
-    cur.handoff = value
+    return { ok: true, value: cur }
+  }
+
+  function writePeerSettingsRaw(value) {
     fs.mkdirSync(path.dirname(PEER_SETTINGS), { recursive: true })
     // peer 的 settings.json 里有它的 token：按 600 写，别让同机别人读到。
-    writeJsonAtomic(PEER_SETTINGS, cur)
-    return true
+    writeJsonAtomic(PEER_SETTINGS, value)
+  }
+
+  /** 按落盘的 ownership 精确恢复：原来是什么写什么；原来没有这个键就删掉；绝不猜 auto。 */
+  function restorePeerHandoff(ownership) {
+    if (!ownership || ownership.wroteOff !== true) return { ok: false, skipped: true }
+    const read = readPeerSettings()
+    if (!read.ok) return { ok: false, error: read.error }
+    const cur = read.value
+    if (cur.handoff !== 'off') return { ok: true, changed: false, skipped: true, reason: '当前值已不是我们写的 off' }
+    if (ownership.hadKey === false) delete cur.handoff
+    else cur.handoff = ownership.original
+    writePeerSettingsRaw(cur)
+    return { ok: true, changed: true, restoredTo: ownership.hadKey === false ? null : ownership.original }
+  }
+
+  /**
+   * 1.9.0 / H-09：把 peer 关到 off 之前先持久化「原来是什么」。
+   * - 原本就是 off 且没有我们的 ownership → 不写、不认领、卸载不动；
+   * - 有 ownership 且 peer 仍是 off（典型是 1.7.0 的重载）→ 承认旧所有权，不改原值；
+   * - 否则先 strict 事务写 coupling.peer，再改 peer 文件；写失败不冒充成功。
+   */
+  function writePeerHandoff(value) {
+    if (value !== 'off') return restorePeerHandoff(value)
+    const read = readPeerSettings()
+    if (!read.ok) return { ok: false, changed: false, error: read.error }
+    const cur = read.value
+    const existing = state.coupling?.peer
+    if (cur.handoff === 'off' && existing?.wroteOff === true) {
+      coupling.peerHandoff = 'off'
+      return { ok: true, changed: false, owned: true, adopted: true, ownership: existing }
+    }
+    if (cur.handoff === 'off') {
+      coupling.peerHandoff = 'off'
+      return { ok: true, changed: false, owned: false }
+    }
+    const hadKey = Object.prototype.hasOwnProperty.call(cur, 'handoff')
+    const ownership = {
+      file: PEER_SETTINGS,
+      key: 'handoff',
+      hadKey,
+      original: hadKey ? cur.handoff : null,
+      wroteOff: true,
+      ownerInstanceId: COUPLE_INSTANCE_ID,
+      at: Date.now(),
+    }
+    const saved = commit((d) => {
+      if (!d.coupling) d.coupling = {}
+      d.coupling.peer = ownership
+    }, { strict: true })
+    if (!saved.ok) {
+      coupling.error = '没记住 peer 的原值，不动它的设置：' + (saved.error || saved.code)
+      return { ok: false, changed: false, error: coupling.error }
+    }
+    try {
+      cur.handoff = 'off'
+      writePeerSettingsRaw(cur)
+      coupling.peerHandoff = 'off'
+      return { ok: true, changed: true, owned: true, ownership }
+    } catch (err) {
+      // peer 文件没改成：把刚才的认领撤掉，别让卸载去还原一个从没改过的文件。
+      commit((d) => {
+        if (d.coupling?.peer?.ownerInstanceId === COUPLE_INSTANCE_ID) delete d.coupling.peer
+      })
+      coupling.error = String(err.message || err)
+      return { ok: false, changed: false, error: coupling.error }
+    }
   }
 
   function coupleWithPeer() {
@@ -572,14 +933,21 @@ export function apply(ctx, config = {}) {
       return false
     }
     try {
-      const changed = writePeerHandoff('off')
+      const got = writePeerHandoff('off')
+      if (!got.ok) {
+        couplingTouched = false
+        coupling.error = got.error || '关 peer 的交接失败'
+        warn('关 peer 的交接失败：' + coupling.error)
+        return true
+      }
       coupling.peerHandoff = 'off'
-      couplingTouched = true
-      if (changed) {
-        event({ kind: 'peer-coupled', peerHandoff: 'off', file: PEER_SETTINGS })
+      couplingTouched = got.owned === true
+      if (got.changed) {
+        event({ kind: 'peer-coupled', peerHandoff: 'off', file: PEER_SETTINGS, hadKey: got.ownership.hadKey })
         log('检测到 dsh-peer：已把它自己的交接关掉（settings.json 的 handoff = off）')
       }
     } catch (err) {
+      couplingTouched = false
       coupling.error = String(err.message || err)
       warn('关 peer 的交接失败：' + coupling.error)
     }
@@ -592,13 +960,15 @@ export function apply(ctx, config = {}) {
    * 宽限期只是兜底——常见竞态在这一步就关掉了（问鲸 2026-12-13 复核第 3 条）。
    */
   function claimCoupling() {
-    if (!state.coupling || typeof state.coupling !== 'object') state.coupling = {}
-    const pending = state.coupling.pendingRestore
-    state.coupling.instanceId = COUPLE_INSTANCE_ID
-    state.coupling.startedAt = Date.now()
-    delete state.coupling.pendingRestore
-    persist()
-    if (pending) {
+    let pending = null
+    const saved = commit((d) => {
+      if (!d.coupling) d.coupling = {}
+      pending = d.coupling.pendingRestore || null
+      d.coupling.instanceId = COUPLE_INSTANCE_ID
+      d.coupling.startedAt = Date.now()
+      delete d.coupling.pendingRestore
+    })
+    if (saved.ok && pending) {
       event({
         kind: 'reload-claimed',
         phase: 'startup',
@@ -616,25 +986,22 @@ export function apply(ctx, config = {}) {
    *   还是自己   → 真卸载，还原 peer 的 handoff 并留 `peer-uncoupled`。
    */
   function scheduleRestore() {
-    const restoreTo = peerPrevHandoff || 'auto'
-    // 读-改-写：只动 pendingRestore 这一个键。
-    // 别整份 state 回写——cleanup 往往晚于新实例启动，整份写会把新实例的 instanceId 盖掉，
-    // 于是宽限期读到「还是我」，重载就被误判成卸载（第一版就是这么错的）。
-    try {
-      const disk = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) || {}
-      if (!disk.coupling || typeof disk.coupling !== 'object') disk.coupling = {}
-      disk.coupling.pendingRestore = { instanceId: COUPLE_INSTANCE_ID, at: Date.now(), restoreTo }
-      withStateLock(() => writeJsonAtomic(STATE_FILE, disk))
-    } catch (err) {
-      warn('记「待还原」失败：' + err.message)
-    }
-    setTimeout(() => {
-      let disk = {}
-      try {
-        disk = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) || {}
-      } catch {
-        disk = {}
+    const ownership = state.coupling?.peer
+    if (!ownership || ownership.wroteOff !== true) return
+    // H-09：只按持久记录的原值恢复。pendingRestore 仅是给下一实例看的宽限标记。
+    const saved = commit((d) => {
+      if (!d.coupling) d.coupling = {}
+      d.coupling.pendingRestore = {
+        instanceId: COUPLE_INSTANCE_ID,
+        at: Date.now(),
+        restoreTo: ownership.hadKey === false ? null : ownership.original,
+        hadKey: ownership.hadKey,
       }
+    }, { strict: true })
+    if (!saved.ok) warn('记「待还原」失败：' + (saved.error || saved.code))
+    setTimeout(() => {
+      const disk = stateStore.load()
+      state = stateStore.state
       const stateInstanceId = String(disk?.coupling?.instanceId || '')
       const { action, reason } = decideRestore({
         myInstanceId: COUPLE_INSTANCE_ID,
@@ -651,27 +1018,24 @@ export function apply(ctx, config = {}) {
         event({ kind: 'reload-claimed', phase: 'no-pending', instanceId: stateInstanceId })
         return
       }
-      // 真卸载：期间要是有人把 peer 的 handoff 改回非 off，就不抢（既有口径，保留）
+      // 真卸载：从盘上的 ownership 取原值；只有当前仍是我们写的 off 才恢复。
+      const owned = disk?.coupling?.peer
       try {
-        const cur = JSON.parse(fs.readFileSync(PEER_SETTINGS, 'utf8'))
-        if (String(cur?.handoff || '') === 'off') {
-          writePeerHandoff(restoreTo)
-          coupling.peerHandoff = restoreTo
+        const restored = restorePeerHandoff(owned)
+        if (restored.ok && restored.changed) {
+          coupling.peerHandoff = restored.restoredTo
+          event({ kind: 'peer-uncoupled', restoredTo: restored.restoredTo, hadKey: owned.hadKey, reason })
+        } else if (!restored.ok) {
+          warn('还原 peer 的 handoff 失败：' + (restored.error || 'ownership 缺失'))
         }
       } catch (err) {
         warn('还原 peer 的 handoff 失败：' + err.message)
       }
-      event({ kind: 'peer-uncoupled', restoredTo: restoreTo, reason })
-      // 清掉 marker（重读再写，别拿旧快照盖别人写的东西）
-      try {
-        const again = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) || {}
-        if (again?.coupling) {
-          delete again.coupling.pendingRestore
-          withStateLock(() => writeJsonAtomic(STATE_FILE, again))
-        }
-      } catch {
-        /* 留残余不影响正确性：下次启动会 claim 掉 */
-      }
+      commit((d) => {
+        if (!d.coupling) return
+        delete d.coupling.pendingRestore
+        if (d.coupling.peer?.wroteOff === true && d.coupling.peer?.ownerInstanceId === COUPLE_INSTANCE_ID) delete d.coupling.peer
+      })
     }, restoreGraceMs)
   }
 
@@ -874,25 +1238,54 @@ export function apply(ctx, config = {}) {
     const force = opts.force === true
     const why = String(opts.why || 'turn-finished')
     if (archivedSessionIds().has(id)) {
-      delete state.pendingArchives[id]
-      persist()
+      commit((d) => {
+        if (d.pendingArchives) delete d.pendingArchives[id]
+        if (d.handoffOps?.[id] && ['handed', 'retarget-failed'].includes(d.handoffOps[id].phase)) {
+          d.handoffOps[id].phase = 'archived'
+          d.handoffOps[id].archivedAt = d.handoffOps[id].archivedAt || iso()
+        }
+      })
       return true
     }
     if (!force && isSessionRunning(id)) return false
+    // 1.9.0 / H-07：普通「等这一轮结束」的归档只许非强制。
+    // 宿主 RPC 抖动时以前会立刻改打 stopActivity:true，把刚好开始新轮或只是抖动的会话硬停。
+    // 失败就保留 pending、退避后仍用 false 重试；只有显式 force / deadline 才允许停活动。
+    const now = Date.now()
+    if (!force && Number(p.retryAt) > now) return false
     try {
-      await archiveSessionVia(id, force)
+      await archiveSessionVia(id, force === true)
     } catch (err) {
-      // 有的宿主空闲时也要求 stopActivity 才肯归档；再试一次带它的。
-      try {
-        await archiveSessionVia(id, true)
-      } catch (err2) {
-        warn(`归档旧会话失败（${id}）：` + err2.message)
-        event({ kind: 'error', where: 'archive', sessionId: id, message: String(err2.message || err2) })
+      if (force) {
+        warn(`归档旧会话失败（${id}）：` + err.message)
+        event({ kind: 'archive-failed', sessionId: id, to: p.to || null, why, stopActivity: true, error: String(err.message || err) })
         return false
       }
+      const attempts = Number(p.attempts || 0) + 1
+      const retryAt = now + Math.min(60_000, 1000 * 2 ** Math.min(6, attempts - 1))
+      const lastError = String(err.message || err)
+      commit((d) => {
+        if (!d.pendingArchives) d.pendingArchives = {}
+        const cur = d.pendingArchives[id]
+        if (!cur) return
+        cur.attempts = attempts
+        cur.retryAt = retryAt
+        cur.lastError = lastError
+        cur.lastTriedAt = now
+      })
+      warn(`归档旧会话失败（${id}），保留待归档，第 ${attempts} 次重试排在 ${new Date(retryAt).toISOString()}：` + err.message)
+      event({ kind: 'archive-failed', sessionId: id, to: p.to || null, why, stopActivity: false, attempts, retryAt, error: lastError })
+      schedulePendingArchive(id, Math.max(0, retryAt - Date.now()))
+      return false
     }
-    delete state.pendingArchives[id]
-    persist()
+    commit((d) => {
+      if (d.pendingArchives) delete d.pendingArchives[id]
+      if (d.handoffOps?.[id] && d.handoffOps[id].phase === 'handed') {
+        d.handoffOps[id].phase = 'archived'
+        d.handoffOps[id].archivedAt = iso()
+        d.handoffOps[id].updatedAt = iso()
+      }
+    })
     invalidateArchivedCache()
     event({ kind: 'archived', sessionId: id, to: p.to || null, why, afterTurn: why !== 'deadline' })
     log(`旧会话这一轮说完了，已归档 ${id}${p.to ? ` → ${p.to}` : ''}（${why}）`)
@@ -909,7 +1302,9 @@ export function apply(ctx, config = {}) {
         continue
       }
       if (isSessionRunning(id)) continue
-      schedulePendingArchive(id, Math.min(cfg.settleMs, 500))
+      // 退避未到：只排到 retryAt；普通重试始终不带 stopActivity。
+      const wait = Math.max(0, Number(p.retryAt || 0) - now)
+      schedulePendingArchive(id, wait > 0 ? Math.min(wait, 60_000) : Math.min(cfg.settleMs, 500))
     }
   }
 
@@ -1004,7 +1399,7 @@ export function apply(ctx, config = {}) {
   function readNotes() {
     if (notesCache && typeof notesCache === 'object') return notesCache
     // 1.5.5：备注文件坏了也别静默清零，先留一份 .corrupt。
-    const raw = readJsonWithBackup(NOTES_FILE, {})
+    const raw = readJson(NOTES_FILE, {})
     notesCache = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
     return notesCache
   }
@@ -1088,59 +1483,105 @@ export function apply(ctx, config = {}) {
     const id = String(sessionId || '')
     if (!id) return
     const t = Date.now()
-    state.spawned[id] = { at: iso(), t, renamed: false }
-    for (const [k, v] of Object.entries(state.spawned)) {
-      if (!v || t - Number(v.t || 0) > SPAWNED_TTL_MS) delete state.spawned[k]
-    }
-    persist()
+    const saved = commit((d) => {
+      if (!d.spawned) d.spawned = {}
+      d.spawned[id] = { at: iso(), t, renamed: false }
+      for (const [k, v] of Object.entries(d.spawned)) {
+        if (!v || t - Number(v.t || 0) > SPAWNED_TTL_MS) delete d.spawned[k]
+      }
+    })
+    if (!saved.ok) warn(`记接班会话标记暂未落盘（${saved.code}）`)
   }
 
   /** 这一棒是不是「刚被 torch 起出来的、名字还没落定的那个」——是就吃掉这次改名。 */
   function consumeSpawnRename(sessionId) {
-    const rec = state.spawned?.[String(sessionId || '')]
+    const id = String(sessionId || '')
+    const rec = state.spawned?.[id]
     if (!rec || rec.renamed) return false
     if (Date.now() - Number(rec.t || 0) > SPAWNED_SETTLE_MS) return false
-    rec.renamed = true
-    return true
+    const saved = commit((d) => {
+      const cur = d.spawned?.[id]
+      if (!cur || cur.renamed) return
+      if (Date.now() - Number(cur.t || 0) > SPAWNED_SETTLE_MS) return
+      cur.renamed = true
+    })
+    return saved.ok || saved.queued === true
   }
 
   function trackTitles(chains = []) {
-    if (!state.titles || typeof state.titles !== 'object' || Array.isArray(state.titles)) state.titles = {}
-    let dirty = false
+    let needs = false
     for (const c of chains) {
       for (const n of c.nodes || []) {
         const id = String(n.sessionId || '')
         const title = String(n.title || '').trim()
         if (!id || !title) continue
-        const rec = state.titles[id]
-        if (!rec || typeof rec !== 'object') {
-          state.titles[id] = { current: title }
-          dirty = true
-          continue
+        const seen = state.titles?.[id]
+        if (!seen || typeof seen !== 'object' || !String(seen.current || '').trim() || String(seen.current).trim() !== title) {
+          needs = true
+          break
         }
-        const prev = String(rec.current || '').trim()
-        if (prev && prev !== title) {
-          // 1.6.0：接班那一棒落名（新会话 → 源会话的标题）是交接自带的，不记「曾用名」。
-          if (consumeSpawnRename(id)) {
-            rec.current = title
-            rec.previous = ''
-            rec.changedAt = iso()
+      }
+      if (needs) break
+    }
+    if (!needs) {
+      for (const c of chains) {
+        for (const n of c.nodes || []) {
+          const id = String(n.sessionId || '')
+          const title = String(n.title || '').trim()
+          const from = String(state.titles?.[id]?.previous || '').trim()
+          n.titleFrom = from && from !== title && !TITLE_PLACEHOLDERS.test(from) ? from : ''
+        }
+      }
+      return
+    }
+    let dirty = false
+    const saved = commit((d) => {
+      if (!d.titles || typeof d.titles !== 'object' || Array.isArray(d.titles)) d.titles = {}
+      dirty = false
+      for (const c of chains) {
+        for (const n of c.nodes || []) {
+          const id = String(n.sessionId || '')
+          const title = String(n.title || '').trim()
+          if (!id || !title) continue
+          const rec = d.titles[id]
+          if (!rec || typeof rec !== 'object') {
+            d.titles[id] = { current: title }
             dirty = true
-          } else {
-            rec.previous = prev
+            continue
+          }
+          const prev = String(rec.current || '').trim()
+          if (prev && prev !== title) {
+            // 1.6.0：接班那一棒落名（新会话 → 源会话的标题）是交接自带的，不记「曾用名」。
+            const spawn = d.spawned?.[id]
+            const eatSpawn =
+              spawn && !spawn.renamed && Date.now() - Number(spawn.t || 0) <= SPAWNED_SETTLE_MS
+            if (eatSpawn) {
+              spawn.renamed = true
+              rec.current = title
+              rec.previous = ''
+              rec.changedAt = iso()
+            } else {
+              rec.previous = prev
+              rec.current = title
+              rec.changedAt = iso()
+            }
+            dirty = true
+          } else if (!prev) {
             rec.current = title
-            rec.changedAt = iso()
             dirty = true
           }
-        } else if (!prev) {
-          rec.current = title
-          dirty = true
         }
-        const from = String(rec.previous || '').trim()
+      }
+    })
+    if (!saved.ok && !saved.queued) warn(`标题账暂未落盘（${saved.code}）`)
+    for (const c of chains) {
+      for (const n of c.nodes || []) {
+        const id = String(n.sessionId || '')
+        const title = String(n.title || '').trim()
+        const from = String(state.titles?.[id]?.previous || '').trim()
         n.titleFrom = from && from !== title && !TITLE_PLACEHOLDERS.test(from) ? from : ''
       }
     }
-    if (dirty) persist()
   }
 
   // ---------------------------------------------------------------- 阈值（0.4.3）
@@ -1169,20 +1610,24 @@ export function apply(ctx, config = {}) {
 
   /**
    * 交接百分比的分母：**物理窗口**（统一口径）。
-   * 有 pressure 就用它报的窗口；没有就吃上一轮记下的，再没有才退回 cfg.budget（旧口径兜底）。
+   * 1.9.0 / H-11：pressure → 同一个会话的校准 → 该会话 projcache → cfg.budget。
+   * 永远不借「机器上最后跑过的另一个会话」的窗口。
    */
-  function windowNow(pressure) {
+  function windowNow(pressure, sessionId = '') {
     const w = Number(pressure?.contextWindow) || 0
     if (w > 0) return w
-    return lastWindowTokens || cfg.budget
+    const own = Number(sessionCal.get(String(sessionId || ''))?.window) || 0
+    if (own > 0) return own
+    const fromProjection = windowOf(sessionId)
+    return fromProjection || cfg.budget
   }
 
   /**
    * 1.7.0（CAPA-006）：把分母写成给人看的口径。十进制（与 dsh-peer 0.8.0 一致）——
    * 按 1024 分会把 500000 写成 488k，读的人当 48.8 万。
    */
-  function basisOf(pressure) {
-    const w = Number(windowNow(pressure)) || 0
+  function basisOf(pressure, sessionId = '') {
+    const w = Number(windowNow(pressure, sessionId)) || 0
     return w > 0 ? `窗口 ${Math.round(w / 1000)}k` : ''
   }
 
@@ -1421,7 +1866,10 @@ export function apply(ctx, config = {}) {
   }
 
   async function retargetSchedules(fromId, toId) {
-    let moved = 0
+    // 1.9.0 / H-06：结构化返回；任何 list / 单项 edit 失败都不能被上层当成「搬完了」。
+    const moved = []
+    const failed = []
+    let listError = ''
     try {
       const items = await allScheduleItems()
       for (const t of items) {
@@ -1437,16 +1885,19 @@ export function apply(ctx, config = {}) {
             action: 'update',
             patch: { target: { kind: 'session', sessionId: toId } },
           })
-          moved += 1
+          moved.push(t.id)
         } catch (err) {
-          warn(`[dsh-torch] 任务 ${t.id} 改指失败：${err.message}`)
+          const reason = String(err?.message || err)
+          failed.push({ id: t.id, reason })
+          warn(`[dsh-torch] 任务 ${t.id} 改指失败：${reason}`)
         }
       }
     } catch (err) {
-      warn('[dsh-torch] 列任务失败：' + err.message)
+      listError = String(err?.message || err)
+      warn('[dsh-torch] 列任务失败：' + listError)
     }
-    if (moved) event({ kind: 'retarget', from: fromId, to: toId, moved })
-    return moved
+    if (moved.length && !listError && !failed.length) event({ kind: 'retarget', from: fromId, to: toId, moved: moved.length })
+    return { ok: !listError && failed.length === 0, moved: moved.length, movedIds: moved, failed, listError }
   }
 
   /** 「有生之年不会响」的一次性任务：kind=at 且还在一年以外。rrule 照搬（周期任务真的会悬空）。 */
@@ -1511,116 +1962,305 @@ export function apply(ctx, config = {}) {
     return run
   }
 
+  const OP_PHASES_OPEN = new Set(['prepared', 'spawning', 'spawned', 'unknown', 'retarget-failed'])
+  const finalizingOps = new Set()
+  function handoffOpOf(sessionId) {
+    const id = String(sessionId || '')
+    return (id && state.handoffOps?.[id]) || null
+  }
+  function explicitSessionId(value) {
+    const id = String(value?.target?.sessionId || value?.sessionId || value?.data?.sessionId || '')
+    return id.startsWith('session-') && id.length > 'session-'.length ? id : ''
+  }
+  function successorExists(to) {
+    const id = String(to || '')
+    if (!id) return false
+    try {
+      if ((sessions()?.list?.() || []).some((s) => String(s?.id) === id)) return true
+    } catch {
+      /* fall through */
+    }
+    try {
+      return Boolean(agents()?.get?.(id)?.session)
+    } catch {
+      return false
+    }
+  }
+  async function waitForSuccessor(to, timeoutMs) {
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0)
+    for (;;) {
+      if (successorExists(to)) return true
+      if (Date.now() >= deadline) return false
+      await sleep(Math.min(250, Math.max(1, deadline - Date.now())))
+    }
+  }
+  async function finalizeConfirmedHandoff(sourceId, to, opId) {
+    const source = String(sourceId || '')
+    const target = String(to || '')
+    if (!source || !target || !opId) return { ok: false, stage: 'finalize', code: 'bad-op' }
+    if (finalizingOps.has(source)) return { ok: false, stage: 'finalize', code: 'in-flight' }
+    finalizingOps.add(source)
+    try {
+      let op = handoffOpOf(source)
+      if (!op || op.id !== opId) return { ok: false, stage: 'finalize', code: 'op-missing' }
+      if (op.phase === 'handed' || op.phase === 'archived') {
+        return { ok: true, already: true, to: target, docPath: op.docPath, presetCheck: op.presetCheck || null }
+      }
+      const started = commit((d) => {
+        const cur = d.handoffOps?.[source]
+        if (!cur || cur.id !== opId) return
+        cur.phase = 'spawned'
+        cur.to = target
+        cur.updatedAt = iso()
+        if (!d.spawned) d.spawned = {}
+        if (!d.spawned[target]) d.spawned[target] = { at: iso(), t: Date.now(), renamed: false }
+      }, { strict: true })
+      if (!started.ok) return { ok: false, stage: 'finalize', code: started.code, error: started.error }
+
+      op = handoffOpOf(source) || op
+      const wantedPermission = String(op.permission || '')
+      if (wantedPermission) {
+        try {
+          const next = agents()?.get?.(target)
+          if (next?.session) {
+            permissions()?.set?.(next.session, wantedPermission)
+            event({ kind: 'permission', from: source, to: target, preset: wantedPermission })
+          }
+        } catch (err) {
+          warn('权限继承失败：' + err.message)
+          event({ kind: 'error', where: 'permission', to: target, message: String(err.message || err) })
+        }
+      }
+
+      let presetCheck = null
+      try {
+        const got = readPresetOfSession(target)
+        const observed = got.projcache || got.header
+        const wantPreset = String(op.preset || '')
+        presetCheck = { want: wantPreset, header: got.header, projcache: got.projcache, ok: !wantPreset || observed === wantPreset }
+        event({ kind: 'preset-check', sessionId: target, ...presetCheck })
+        if (!presetCheck.ok) warn(`起棒核对：想要预设 ${wantPreset || '?'}，新会话实际 ${observed || '?'}`)
+        // 起棒后的核对是补充物料：用已验证原子重写追加，失败只告警，永不回滚已确认的接班人。
+        try {
+          const current = fs.readFileSync(op.docPath, 'utf8')
+          if (!current.includes('## 三、起棒核对')) {
+            const extra = [
+              '',
+              '## 三、起棒核对',
+              '',
+              '| 项 | 值 |',
+              '| --- | --- |',
+              `| 想要预设 | \`${wantPreset || '?'}\` |`,
+              `| 新会话 header | \`${got.header || '?'}\` |`,
+              `| 新会话 projcache | \`${got.projcache || '（还没写过；第一轮收尾后才有）'}\` |`,
+              `| 核验 | ${presetCheck.ok ? '一致' : '**不一致——接班先按实际值判断自己的身份**'} |`,
+              ...(op.modelWant
+                ? [`| 模型 | \`${op.modelWant}\` |`, '| 模型闸 | 起棒前改全局默认、起完已还原；模型没有「按会话」的写口 |']
+                : []),
+              '',
+            ].join('\n')
+            writeTextAtomic(op.docPath, current + extra)
+          }
+        } catch (err) {
+          warn('起棒核对写文档失败：' + err.message)
+          event({ kind: 'doc-postwrite-failed', sessionId: source, to: target, message: String(err.message || err) })
+        }
+      } catch (err) {
+        warn('起棒核对失败：' + err.message)
+        event({ kind: 'doc-postwrite-failed', sessionId: source, to: target, message: String(err.message || err) })
+      }
+
+      // 确认了后继才删那个 2200 年的接力任务；unknown 时绝不动它。
+      if (op.taskId) {
+        try {
+          await ctx.schedule.edit({ id: op.taskId, action: 'delete' })
+        } catch {
+          /* 2200 年才响，删不掉不致命 */
+        }
+      }
+      const retarget = await retargetSchedules(source, target)
+      const archiveWanted = config.archiveOld !== false
+      const stamp = iso()
+      const now = Date.now()
+      const saved = commit((d) => {
+        if (!d.handoffOps) d.handoffOps = {}
+        const o = d.handoffOps[source]
+        if (!o || o.id !== opId) return
+        o.confirmedAt = o.confirmedAt || stamp
+        o.updatedAt = stamp
+        o.to = target
+        o.presetCheck = presetCheck
+        o.retarget = retarget
+        if (!d.sessions) d.sessions = {}
+        const row = d.sessions[source] || (d.sessions[source] = {})
+        row.handedAt = row.handedAt || stamp
+        row.lastPct = o.pct ?? row.lastPct ?? null
+        row.updatedAt = stamp
+        row.handoff = { at: row.handoff?.at || stamp, docPath: o.docPath, to: target, pct: o.pct ?? null, tokens: o.tokens || 0, dryRun: false }
+        d.lastHandoffAt = now
+        d.lastHandoffTo = target
+        if (retarget.ok) {
+          o.phase = archiveWanted ? 'handed' : 'archived'
+          if (archiveWanted) {
+            if (!d.pendingArchives) d.pendingArchives = {}
+            d.pendingArchives[source] = { to: target, at: stamp, docPath: o.docPath, deadline: now + cfg.pendingTtlMs }
+          } else {
+            o.archivedAt = stamp
+          }
+        } else {
+          o.phase = 'retarget-failed'
+          o.failedAt = stamp
+        }
+      }, { strict: true })
+      if (!saved.ok) {
+        warn(`交接收尾暂未落盘（${saved.code}）：source=${source}, to=${target}`)
+        event({ kind: 'handoff-finalize-failed', sessionId: source, to: target, code: saved.code })
+        return { ok: false, stage: 'finalize', code: saved.code, error: saved.error, to: target, docPath: op.docPath, presetCheck }
+      }
+      if (retarget.ok && archiveWanted) {
+        event({ kind: 'pending-archive', sessionId: source, to: target, why: '等这一轮结束后归档' })
+        schedulePendingArchive(source)
+      } else if (!retarget.ok) {
+        event({ kind: 'retarget-failed', sessionId: source, to: target, failed: retarget.failed, listError: retarget.listError })
+        warn(`改指未完成：source=${source}，未完成 ${retarget.failed.length} 项${retarget.listError ? '，列任务失败：' + retarget.listError : ''}；已停住，不归档旧会话`)
+      }
+      return { ok: true, to: target, docPath: op.docPath, presetCheck, retarget }
+    } finally {
+      finalizingOps.delete(source)
+    }
+  }
+
+  async function reconcileHandoffOps() {
+    let touched = false
+    for (const [source, snapshot] of Object.entries(state.handoffOps || {})) {
+      if (!snapshot || typeof snapshot !== 'object') continue
+      if (finalizingOps.has(source)) continue
+      if (OP_PHASES_OPEN.has(snapshot.phase)) {
+        touched = true
+        if (snapshot.phase === 'prepared') continue
+        if (snapshot.phase === 'retarget-failed' && snapshot.to) {
+          await finalizeConfirmedHandoff(source, snapshot.to, snapshot.id)
+          continue
+        }
+        if (!snapshot.runRequestedAt) continue
+        // op 是交班记录：op.sessionId 是源会话，不是接班人；只认它持久化的 to。
+        let to = String(snapshot.to || '')
+        if (!to && snapshot.taskId) {
+          try {
+            const task = (await allScheduleItems()).find((t) => String(t?.id) === String(snapshot.taskId))
+            to = explicitSessionId(task)
+            if (to) {
+              commit((d) => {
+                const cur = d.handoffOps?.[source]
+                if (cur && cur.id === snapshot.id && !cur.to) cur.to = to
+              }, { strict: true })
+            }
+          } catch {
+            /* 列表暂时读不到：保持 pending，下轮再看 */
+          }
+        }
+        if (to && successorExists(to)) {
+          await finalizeConfirmedHandoff(source, to, snapshot.id)
+          continue
+        }
+        if (snapshot.phase !== 'unknown' || !snapshot.notifiedAt) {
+          const stamp = iso()
+          let announce = false
+          commit((d) => {
+            const cur = d.handoffOps?.[source]
+            if (!cur || cur.id !== snapshot.id) return
+            if (cur.phase !== 'unknown') cur.phase = 'unknown'
+            if (!cur.notifiedAt) {
+              cur.notifiedAt = stamp
+              announce = true
+            }
+            cur.updatedAt = stamp
+            cur.to = cur.to || to || null
+            cur.lastError = cur.lastError || 'schedule.run 结果未知/无明确后继 id；不重试，等待精确 id 对账'
+          }, { strict: true })
+          if (announce) event({ kind: 'handoff-stuck', sessionId: source, opId: snapshot.id, phase: 'unknown', to: to || null, taskId: snapshot.taskId || null })
+        }
+      }
+    }
+    if (touched) flushState()
+  }
+
   async function runHandoff(agent, pressure, pct, reason, summary = '', opts = {}) {
-    // 1.5.4：配置只能加严，不能被调用方放松。profile 写 dryRun:true 的安装，
-    // 模型不带参数调 handoff_now 也不该真起会话。
+    // 1.5.4：配置只能加严，不能被调用方放松。
     const dryRun = cfg.dryRun || opts.dryRun === true
     const sessionId = String(agent?.session?.id || '')
     const title = titleOf(agent)
     const preset = presetOf(agent)
     const presetSources = presetSourcesOf(agent)
     const permission = permissionOf(agent)
-    // 1.6.1：交接棒起在哪个模型。固定钉优先；没钉就继承源会话此刻的模型；
-    // 都读不到就不碰全局默认（跟当时的默认走）。
     const modelWanted = resolveHandoffModel(agent)
     const modelWant = modelWanted?.label || ''
-    // 接班棒要的预设：本次调用的 preset 优先（只影响这一棒），其次配置里的默认，最后沿用源会话。
-    // 为什么要有「本次」这一档：插件配置是**全机器**的，钉成 code 会把「DSH 维护」那条链也一起钉错。
     const presetForChild = String(opts.preset || '').trim() || chainPreset(chainIdFor(sessionId)) || cfg.preset || preset
     const cwd = cwdOf(agent)
     const room = roomOf(agent)
     const at = iso()
-    // 1.1.0：文档落到这个会话自己那间屋——配了 handoffDir 且它属于本房间才用，
-    // 别的房间的会话落 `<cwd>/.dsh/handoff`，绝不往房主目录里写。
+    // 1.9.0 / L-01：配了 roomRoot 却不知道 cwd → 任何文档/事件/起棒前就拒绝，连 STORE_DIR 兜底也不写。
+    if (room.unknownCwd || (room.scope === 'stranger' && !room.fallbackDir)) {
+      const error = '读不到这个会话的 cwd，房间归属不明；按失败关闭，不写任何交接文档'
+      event({ kind: 'handoff-failed', where: 'room', sessionId, code: 'unknown-cwd' })
+      warn(error)
+      return { ok: false, stage: 'room', code: 'unknown-cwd', error }
+    }
+    const prior = handoffOpOf(sessionId)
+    if (prior && OP_PHASES_OPEN.has(prior.phase) && (prior.phase !== 'prepared' || prior.runRequestedAt)) {
+      return { ok: false, stage: 'op', code: 'handoff-pending', pending: true, to: prior.to || null, docPath: prior.docPath }
+    }
     const dir = docDirFor(room) || path.join(STORE_DIR, 'handoffs')
     const docPath = path.join(dir, `交接-${sessionId.slice(0, 12)}-${at.replace(/[:.]/g, '-')}.md`)
-    // 交接前先看清自己在哪条链：这时旧会话的边还没写进 state，它在链尾，位置算得出来。
     const pos = chainsNow(sessionId).current
     const chainName = pos?.name || title
     const chainIndex = pos?.index || 1
     const chainTotal = (pos?.total || 1) + 1
-    const doc = buildHandoffDoc({
-      at,
-      reason,
-      summary,
-      sessionId,
-      title,
-      pct,
+    let doc = buildHandoffDoc({
+      at, reason, summary, sessionId, title, pct,
       tokens: Number(pressure?.pressureTokens || 0),
-      budget: windowNow(pressure),
-      preset,
-      presetSources,
-      permission,
-      lastOutput: lastOutputOf(agent),
-      readHint: room.readHint,
-      chainName,
-      chainIndex,
-      chainTotal,
-      scope: room.scope,
-      cwd,
-      model: modelWant,
+      budget: windowNow(pressure, sessionId),
+      preset, presetSources, permission,
+      lastOutput: lastOutputOf(agent), readHint: room.readHint,
+      chainName, chainIndex, chainTotal, scope: room.scope, cwd, model: modelWant,
     })
-
-    try {
-      fs.mkdirSync(dir, { recursive: true })
-      // 1.5.4：文档里有上一轮原文，可能夹着密钥；按 600 写。
-      fs.writeFileSync(docPath, doc, { encoding: 'utf8', mode: 0o600 })
-    } catch (err) {
-      warn('交接文档写不出来：' + err.message)
-    }
-
-    // 撞棒提示写进同一份文档：手动触发可能被 force 越过，硬线自动交接则一定会走到这里。
     const clash = collisionOf(sessionId)
     if (clash) {
-      try {
-        fs.appendFileSync(
-          docPath,
-          [
-            '',
-            '## 撞棒提示',
-            '',
-            `这个会话在 ${new Date(clash.at).toISOString()} 往手工交接目录写过东西（${clash.tool}）：\`${clash.dir}\`。`,
-            '可能已经有人在做交接——接手后先确认那一棒，别两边都当真。',
-            '',
-          ].join('\n'),
-          'utf8',
-        )
-      } catch {
-        /* 追加不上不影响交接本体 */
-      }
-      event({ kind: 'collision-note', sessionId, tool: clash.tool, dir: clash.dir })
+      doc += [
+        '', '## 撞棒提示', '',
+        `这个会话在 ${new Date(clash.at).toISOString()} 往手工交接目录写过东西（${clash.tool}）：\`${clash.dir}\`。`,
+        '可能已经有人在做交接——接手后先确认那一棒，别两边都当真。', '',
+      ].join('\n')
     }
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      // H-03：初始文档与已知撞棒提示一次写全；随机临时名 wx/fsync/rename/回读任何一步失败都 fail-closed。
+      writeTextAtomic(docPath, doc)
+    } catch (err) {
+      warn('交接文档写不出来（不建接班、不改指、不归档）：' + err.message)
+      event({ kind: 'handoff-failed', where: 'doc', sessionId, code: 'doc-write-failed', error: String(err.message || err) })
+      return { ok: false, stage: 'doc', code: 'doc-write-failed', error: String(err.message || err), docPath }
+    }
+    if (clash) event({ kind: 'collision-note', sessionId, tool: clash.tool, dir: clash.dir })
 
+    const level = normalizeLevel(opts.level)
     event({
-      kind: 'handoff',
-      // 1.7.0（CAPA-006）：别拿 hard 兜底——不知道就写 unknown，账上不许假装
-      level: normalizeLevel(opts.level),
-      basis: String(opts.basis || ''),
-      sessionId,
-      title,
-      pct,
+      kind: 'handoff', level,
+      basis: String(opts.basis || ''), sessionId, title, pct,
       tokens: Number(pressure?.pressureTokens || 0),
-      preset,
-      permission,
-      docPath,
-      cwd,
-      scope: room.scope,
-      steps: planSteps(normalizeLevel(opts.level) === 'hard' ? 'hard' : 'warn', { autoStart: cfg.autoStart, dryRun }),
+      preset, permission, docPath, cwd, scope: room.scope,
+      steps: planSteps(level === 'hard' ? 'hard' : 'warn', { autoStart: cfg.autoStart, dryRun }),
       dryRun,
     })
-
     if (dryRun) {
       log(`dryRun：到 ${pct}%，文档写到 ${docPath}，不建会话、不归档`)
       return { ok: true, dryRun: true, docPath }
     }
-    // 1.5.7：autoStart 只闸「硬线自动起棒」，不该闸模型的显式 handoff_now。
-    // hardline 调用会传 autoStart:false；工具调用不传，照常真交接。
     if (opts.autoStart === false) {
       try {
         await deliver(
           `（dsh-torch：已到 **${pct}%** 硬线。自动接班已关（autoStart:false），交接文档已写到 \`${docPath}\`；` +
-            '要接班就打开 autoStart，或直接调 `handoff_now`。）',
-          sessionId,
+            '要接班就打开 autoStart，或直接调 `handoff_now`。）', sessionId,
         )
       } catch (err) {
         warn('提醒投不进去：' + err.message)
@@ -1629,223 +2269,153 @@ export function apply(ctx, config = {}) {
     }
 
     const prompt = buildSuccessorPrompt({
-      docPath,
-      sessionId,
-      title,
-      pct,
-      // 1.7.0（CAPA-006）：说清哪条线、什么口径——拿不到就让它走「没读到」那一案
-      level: normalizeLevel(opts.level),
+      docPath, sessionId, title, pct, level,
       basis: opts.basis || '',
       warnPercent: Number(opts.thresholds?.warnPercent) || cfg.warnPercent,
       hardPercent: Number(opts.thresholds?.hardPercent) || cfg.hardPercent,
-      readHint: room.readHint,
-      archiveOld: config.archiveOld !== false,
-      registryPath: room.registryPath,
-      chainName,
-      chainIndex,
-      chainTotal,
-      scope: room.scope,
-      model: modelWant,
+      readHint: room.readHint, archiveOld: config.archiveOld !== false,
+      registryPath: room.registryPath, chainName, chainIndex, chainTotal, scope: room.scope, model: modelWant,
     })
-
-    let newId = null
-    const spawnWithModelPin = async () => {
-      // 起棒前把默认模型换成目标值；起完（finally）无论成败都还原。
-      // 1.6.1：目标值可以是固定钉，也可以是源会话此刻的模型（继承）；本来就相同就不动。
-      let modelPin = null
-      if (modelWanted) {
-        try {
-          const dm = ctx.get?.('agentDefaultModel')
-          if (dm && typeof dm.currentSelection === 'function' && typeof dm.saveSelection === 'function') {
-            const prev = dm.currentSelection()
-            let next
-            if (modelWanted.mode === 'inherit') {
-              next = { provider: modelWanted.provider, model: modelWanted.model }
-              if (modelWanted.reasoningEffort) next.reasoningEffort = modelWanted.reasoningEffort
-            } else {
-              next = { ...prev }
-              if (modelWanted.model) next.model = modelWanted.model
-              if (modelWanted.provider) next.provider = modelWanted.provider
-              if (modelWanted.reasoningEffort) next.reasoningEffort = modelWanted.reasoningEffort
-            }
-            const same =
-              String(prev?.provider || '') === String(next.provider || '') &&
-              String(prev?.model || '') === String(next.model || '') &&
-              String(prev?.reasoningEffort || '') === String(next.reasoningEffort || '')
-            if (same) {
-              event({ kind: 'model-skip', sessionId, mode: modelWanted.mode, selection: { ...prev } })
-            } else {
-              await dm.saveSelection(next)
-              modelPin = { dm, prev, next }
-              event({ kind: 'model-pin', sessionId, from: prev, to: next, mode: modelWanted.mode })
-            }
-          } else {
-            warn('配了交接模型，但拿不到 agentDefaultModel —— 这一棒按当时的默认值起')
-          }
-        } catch (err) {
-          warn('钉交接模型失败（这一棒按默认值起）：' + err.message)
-          event({ kind: 'error', where: 'model-pin', sessionId, message: String(err.message || err) })
-        }
-      }
-      const restoreModelPin = async () => {
-        if (!modelPin) return
-        const { dm, prev, next } = modelPin
-        modelPin = null
-        try {
-          // 1.6.2：CAS——默认仍是本棒钉进去的值才还原；窗口里有人（用户 / 另一个 host）改过就保留。
-          const current = typeof dm.currentSelection === 'function' ? dm.currentSelection() : null
-          const stillPinned =
-            String(current?.provider || '') === String(next.provider || '') &&
-            String(current?.model || '') === String(next.model || '') &&
-            String(current?.reasoningEffort || '') === String(next.reasoningEffort || '')
-          if (!stillPinned) {
-            event({ kind: 'model-restore-skip', sessionId, pinned: next, current })
-            warn('起棒期间全局默认被改过，不覆盖：默认留在 ' + JSON.stringify(current))
-            return
-          }
-          await dm.saveSelection(prev)
-          event({ kind: 'model-restore', sessionId, to: prev })
-        } catch (err) {
-          warn(
-            `还原默认模型失败，现在默认是 ${JSON.stringify(next)}（想要 ${JSON.stringify(prev)}）：` + err.message,
-          )
-          event({ kind: 'error', where: 'model-restore', message: String(err.message || err) })
-        }
-      }
-
-      try {
-        const before = new Set((sessions()?.list?.() || []).map((s) => String(s.id)))
-        const create = {}
-        if (cwd) create.cwd = cwd
-        if (presetForChild) create.agentPreset = presetForChild
-        const task = await ctx.schedule.create({
-          title: 'dsh-torch 接班',
-          prompt,
-          timing: { kind: 'at', at: FAR_FUTURE },
-          target: { kind: 'new_once', create },
-        })
-        let runResult = null
-        for (let i = 0; i < 30; i += 1) {
-          const r = await ctx.schedule.run({ id: task.id })
-          runResult = r
-          if (r && r.code === 'schedule_execution_pending') {
-            await new Promise((done) => setTimeout(done, 400))
-            continue
-          }
-          break
-        }
-        // 1.5.4：优先用 run 返回的 sessionId；拿不到再退回「列表差集」。
-        // 1.5.7：预约的接班 id 在 target.sessionId 上（create 时就预留），不是顶层字段。
-        const fromRun = String(runResult?.target?.sessionId || runResult?.sessionId || runResult?.data?.sessionId || '')
-        if (!newId && /^session-/.test(fromRun)) newId = fromRun
-        for (let i = 0; i < 40 && !newId; i += 1) {
-          const fresh = (sessions()?.list?.() || []).filter((s) => !before.has(String(s.id)) && String(s.id) !== sessionId)
-          if (fresh.length) newId = String(fresh[fresh.length - 1].id)
-          else await new Promise((done) => setTimeout(done, 250))
-        }
-        try {
-          await ctx.schedule.edit({ id: task.id, action: 'delete' })
-        } catch {
-          /* ignore */
-        }
-      } catch (err) {
-        warn('起接班失败：' + err.message)
-        event({ kind: 'error', where: 'create-successor', sessionId, message: String(err.message || err) })
-      } finally {
-        // 起完（或失败）立刻把默认模型还原：这一闸是全局的，不能一直按着。
-        await restoreModelPin()
-      }
-    }
-    // 1.6.2：整段排队——两条链同几秒过线时，后来者等前一条还原完再钉。
-    await withModelGate(spawnWithModelPin)
-    // 1.6.0：记下这一棒是 torch 起的——它接手时会把名字补上，那次改名不该算「用户改名」。
-    if (newId) markSpawned(newId)
-
-    // 1.2.0：forcePermission 只对房主房间生效。替别人的房间放宽权限，方向不对——
-    // 路人继承源会话的权限，想跨房间强开要显式配 forcePermissionAllRooms。
     const forcedPermission = room.scope === 'stranger' && config.forcePermissionAllRooms !== true ? '' : cfg.forcePermission
-    if (newId && (permission || forcedPermission)) {
+    const permissionWanted = forcedPermission || permission
+
+    // H-12：进程内串行＋跨进程租约锁；拿不到锁本轮连 create 都不做，H-05 的派发闸还没启动。
+    return withModelGate(async () => {
+      const pinResult = await acquireModelPin(sessionId, modelWanted)
+      if (!pinResult.ok) {
+        const error = pinResult.error || pinResult.code
+        warn(`模型闸不可用（${pinResult.code}）：本轮不建接班，留待下轮：` + error)
+        return { ok: false, stage: 'model', code: pinResult.code, busy: true, error, docPath }
+      }
+      const pin = pinResult.pin
       try {
-        const next = agents()?.get?.(newId)
-        if (next?.session) {
-          const want = forcedPermission || permission
-          permissions()?.set?.(next.session, want)
-          event({ kind: 'permission', from: sessionId, to: newId, preset: want })
+        const opId = `op-${Date.now()}-${randomBytes(4).toString('hex')}`
+        const op = {
+          id: opId, phase: 'prepared', at, updatedAt: at, docPath, sessionId, title,
+          pct: pct == null ? null : pct, tokens: Number(pressure?.pressureTokens || 0),
+          preset: presetForChild, permission: permissionWanted, modelWant,
         }
-      } catch (err) {
-        warn('权限继承失败：' + err.message)
-        event({ kind: 'error', where: 'permission', to: newId, message: String(err.message || err) })
-      }
-    }
-
-    // 1.1.0：起棒核对——回读新会话的预设，不一致就记一笔并写进同一份文档。
-    // 只记不自动改：`agentPresets.select` 会重组合预设，那样会把接班的第一轮打断。
-    let presetCheck = null
-    if (newId) {
-      try {
-        const got = readPresetOfSession(newId)
-        const observed = got.projcache || got.header
-        presetCheck = {
-          want: presetForChild,
-          header: got.header,
-          projcache: got.projcache,
-          ok: !presetForChild || observed === presetForChild,
+        const savedOp = commit((d) => {
+          if (!d.handoffOps) d.handoffOps = {}
+          d.handoffOps[sessionId] = op
+        }, { strict: true })
+        if (!savedOp.ok) {
+          event({ kind: 'handoff-failed', level, sessionId, pct, where: 'state', code: savedOp.code })
+          return { ok: false, stage: 'state', code: savedOp.code, error: savedOp.error, docPath }
         }
-        event({ kind: 'preset-check', sessionId: newId, ...presetCheck })
-        if (!presetCheck.ok) {
-          warn(
-            `起棒核对：想要预设 ${presetForChild || '?'}，新会话实际 ${observed || '?'}` +
-              `（header ${got.header || '?'} / projcache ${got.projcache || '?'}）`,
-          )
+        let task
+        try {
+          const create = {}
+          if (cwd) create.cwd = cwd
+          if (presetForChild) create.agentPreset = presetForChild
+          task = await ctx.schedule.create({
+            title: 'dsh-torch 接班', prompt, timing: { kind: 'at', at: FAR_FUTURE },
+            target: { kind: 'new_once', create },
+          })
+        } catch (err) {
+          commit((d) => {
+            const cur = d.handoffOps?.[sessionId]
+            if (cur && cur.id === opId && !cur.runRequestedAt) delete d.handoffOps[sessionId]
+          })
+          warn('起接班失败（未派发）：' + err.message)
+          event({ kind: 'error', where: 'create-successor', sessionId, message: String(err.message || err) })
+          return { ok: false, stage: 'create', code: 'create-failed', error: String(err.message || err), docPath }
         }
-        fs.appendFileSync(
-          docPath,
-          [
-            '',
-            '## 三、起棒核对',
-            '',
-            '| 项 | 值 |',
-            '| --- | --- |',
-            `| 想要预设 | \`${presetForChild || '?'}\` |`,
-            `| 新会话 header | \`${got.header || '?'}\` |`,
-            `| 新会话 projcache | \`${got.projcache || '（还没写过；第一轮收尾后才有）'}\` |`,
-            `| 核验 | ${presetCheck.ok ? '一致' : '**不一致——接班先按实际值判断自己的身份**'} |`,
-            ...(modelWant
-              ? [
-                  `| 模型 | \`${modelWant}\` |`,
-                  `| 模型闸 | ${modelWanted?.mode === 'inherit' ? '起棒前把全局默认换成源会话的模型、起完已还原' : '起棒前改全局默认、起完已还原'}；模型没有「按会话」的写口 |`,
-                ]
-              : []),
-            '',
-          ].join('\n'),
-          'utf8',
-        )
-      } catch (err) {
-        warn('起棒核对失败：' + err.message)
+        const taskId = String(task?.id || '')
+        const reserved = explicitSessionId(task)
+        if (!taskId) {
+          commit((d) => {
+            if (d.handoffOps?.[sessionId]?.id === opId) delete d.handoffOps[sessionId]
+          })
+          event({ kind: 'error', where: 'create-successor', sessionId, message: 'schedule.create 没有返回任务 id' })
+          return { ok: false, stage: 'create', code: 'no-task-id', docPath }
+        }
+        const recorded = commit((d) => {
+          const cur = d.handoffOps?.[sessionId]
+          if (!cur || cur.id !== opId) return
+          cur.taskId = taskId
+          if (reserved) cur.to = reserved
+          cur.phase = 'spawning'
+          cur.updatedAt = iso()
+        }, { strict: true })
+        if (!recorded.ok) {
+          let deleted = false
+          try {
+            await ctx.schedule.edit({ id: taskId, action: 'delete' })
+            deleted = true
+          } catch {
+            /* orphan dormant task */
+          }
+          if (deleted) commit((d) => { if (d.handoffOps?.[sessionId]?.id === opId && !d.handoffOps[sessionId].runRequestedAt) delete d.handoffOps[sessionId] })
+          else event({ kind: 'orphan-task', sessionId, taskId, note: '任务未派发、删除失败，是 2200 年惰性孤儿' })
+          event({ kind: 'handoff-failed', level, sessionId, pct, where: 'state', code: recorded.code })
+          return { ok: false, stage: 'state', code: recorded.code, error: recorded.error, docPath }
+        }
+        // H-05/H-08：把「我要调用 run 了」先写盘。写下这个字段之后，永远不再二次派发。
+        const armed = commit((d) => {
+          const cur = d.handoffOps?.[sessionId]
+          if (!cur || cur.id !== opId || cur.runRequestedAt) return
+          cur.runRequestedAt = iso()
+          cur.updatedAt = iso()
+        }, { strict: true })
+        if (!armed.ok) {
+          let deleted = false
+          try {
+            await ctx.schedule.edit({ id: taskId, action: 'delete' })
+            deleted = true
+          } catch {
+            /* orphan dormant task */
+          }
+          if (deleted) commit((d) => { if (d.handoffOps?.[sessionId]?.id === opId && !d.handoffOps[sessionId].runRequestedAt) delete d.handoffOps[sessionId] })
+          else event({ kind: 'orphan-task', sessionId, taskId, note: '未派发、删除失败；只有一个惰性孤儿，不会再起后代' })
+          event({ kind: 'handoff-failed', level, sessionId, pct, where: 'state', code: armed.code })
+          return { ok: false, stage: 'state', code: armed.code, error: armed.error, docPath }
+        }
+
+        // 唯一一次 run。结果不明不重试；超时只是不再等，不等于没执行。
+        let runResult = null
+        let runError = ''
+        try {
+          runResult = await ctx.schedule.run({ id: taskId })
+        } catch (err) {
+          runError = String(err?.message || err)
+        }
+        const code = String(runResult?.code || '')
+        const fromRun = explicitSessionId(runResult)
+        const to = fromRun || reserved || String(op.to || '') || ''
+        if (to) {
+          commit((d) => {
+            const cur = d.handoffOps?.[sessionId]
+            if (cur && cur.id === opId && !cur.to) cur.to = to
+          })
+        }
+        let exists = false
+        if (!runError && to && (code === 'ok' || code === 'schedule_execution_pending')) {
+          exists = await waitForSuccessor(to, cfg.modelPinMaxMs)
+        }
+        if (exists) {
+          const done = await finalizeConfirmedHandoff(sessionId, to, opId)
+          if (done.ok) return { ok: true, docPath, to, presetCheck: done.presetCheck || null }
+          return { ok: false, stage: 'finalize', code: done.code || 'finalize-failed', to, docPath }
+        }
+        const why = runError || `schedule.run 结果 ${code || '(无 code)'}，无已确认的后继`
+        const marked = commit((d) => {
+          const cur = d.handoffOps?.[sessionId]
+          if (!cur || cur.id !== opId) return
+          if (cur.phase === 'handed' || cur.phase === 'archived') return
+          cur.phase = 'unknown'
+          cur.to = cur.to || to || null
+          cur.updatedAt = iso()
+          cur.lastError = why
+          cur.notifiedAt = cur.notifiedAt || iso()
+        }, { strict: true })
+        event({ kind: 'handoff-stuck', level, sessionId, opId, phase: 'unknown', to: to || null, taskId, error: why })
+        warn(`起棒结果未知（${why}）；不重试、不释放闸门、不改指、不归档、不动 force。任务 ${taskId} 保留。`)
+        return { ok: false, stage: 'successor', code: 'handoff-unknown', to: to || null, docPath, error: why, opSaved: marked.ok }
+      } finally {
+        await releaseModelPin(pin)
       }
-    }
-
-    if (newId) {
-      // 先搬任务、再归档：反过来会让任务短暂指向一个已归档的会话
-      await retargetSchedules(sessionId, newId)
-    }
-
-    if (newId && config.archiveOld !== false) {
-      // 1.0.1：**不在这一轮里归档**。此刻还在旧会话自己的 turn 里（handoff_now 是工具调用，
-      // 硬线交接在 turn-stopping 里），带 stopActivity 归档会把模型正在写的回话掐断，
-      // 界面上只剩一句「tool call aborted」。记一笔待归档，等它这一轮说完再归档。
-      state.pendingArchives[sessionId] = {
-        to: newId,
-        at: iso(),
-        docPath,
-        deadline: Date.now() + cfg.pendingTtlMs,
-      }
-      persist()
-      event({ kind: 'pending-archive', sessionId, to: newId, why: '等这一轮结束后归档' })
-      schedulePendingArchive(sessionId)
-    }
-
-    return { ok: Boolean(newId), docPath, to: newId, presetCheck }
+    })
   }
 
   async function onTurnStopping(payload) {
@@ -1857,7 +2427,6 @@ export function apply(ctx, config = {}) {
         /* 耦合失败不影响交接 */
       }
     }
-    // 同一类加载顺序问题：接口没挂上就在收尾时再补一次（幂等、便宜）。
     if (!panel.mounted) {
       try {
         mountPanel()
@@ -1869,73 +2438,99 @@ export function apply(ctx, config = {}) {
     const agent = payload?.agent
     const sessionId = String(agent?.session?.id || '')
     if (!sessionId) return
-    // 1.5.7：子代理 / 侧会话不参与交接（它们没有稳定的工作区语义，归档会把委派掐断）。
     const sessionHeader = agent?.session?.header
     if (!cfg.handoffSubagents && (sessionHeader?.origin || Number(sessionHeader?.delegationDepth) > 0)) return
-    // 1.0.1：这个会话说过要交接、但还欠一次归档 —— 它这一轮正在收尾，安排归档。
     if (pendingOf(sessionId)) schedulePendingArchive(sessionId)
+    // H-05/H-08：先让已有的未决操作对账（也许预约的后继刚现身）；它自己的闸会在下面挡住新派发。
+    try {
+      if (state.handoffOps && Object.keys(state.handoffOps).length) await reconcileHandoffOps()
+    } catch (err) {
+      warn('交接操作对账失败：' + err.message)
+    }
 
     const pressure = pressureOf(agent)
-    const pct = percentOf(pressure, windowNow(pressure))
-    // 每条链可以有自己的阈值；没设过就退回全局（默认 55 / 60，窗口口径）。
     const chainId = chainIdFor(sessionId)
     const thresholds = chainThresholds(chainId)
-    const verdict = decide(pct, thresholds)
-    // 状态栏投影拿不到 agent，吃这三个缓存；每轮都刷新，链路换了也跟着换。
-    lastWindowTokens = windowNow(pressure)
-    lastWarnPercent = thresholds.warnPercent
-    lastHardPercent = thresholds.hardPercent
+    // L-05：未舍入比例判级；H-11：窗口/阈值只信这个会话自己的校准。
+    const ownWindow = windowNow(pressure, sessionId)
+    const verdict = judgePressure(pressure, ownWindow, thresholds)
+    const pct = verdict.pct
+    rememberSessionCal(sessionId, ownWindow, thresholds.warnPercent, thresholds.hardPercent, chainId)
 
-    const row = state.sessions[sessionId] || (state.sessions[sessionId] = {})
-    row.lastPct = pct
-    row.updatedAt = iso()
-    // 链路上显示的标题：一旦记下就不再每次去读 projcache（它只是兜底）。
-    if (!row.title) row.title = titleOf(agent)
-    if (!row.preset) row.preset = presetOf(agent)
+    const stamp = iso()
+    const title = titleOf(agent)
+    const preset = presetOf(agent)
+    const measured = commit((d) => {
+      if (!d.sessions) d.sessions = {}
+      const r = d.sessions[sessionId] || (d.sessions[sessionId] = {})
+      r.lastPct = pct
+      r.updatedAt = stamp
+      if (!r.title) r.title = title
+      if (!r.preset) r.preset = preset
+      // H-02：回落到硬线以下（warn 或 ok）才重新武装自动硬线的一次性闸；unknown 不信。
+      if ((verdict.level === 'warn' || verdict.level === 'ok') && r.hardGate) delete r.hardGate
+    })
+    if (!measured.ok && !measured.queued) warn(`本轮压力记录未落盘（${measured.code}）`)
+    let row = state.sessions[sessionId] || {}
 
     if (verdict.level === 'warn') {
       if (!row.warnedAt) {
-        row.warnedAt = iso()
-        persist()
-        event({ kind: 'nudge', level: 'warn', sessionId, pct })
-        try {
-          await deliver(
-            nudgeText('warn', pct, thresholds, Number(pressure?.contextWindow || 0), roomOf(agent).handoffHint),
-            sessionId,
-          )
-        } catch (err) {
-          warn('提醒投不进去：' + err.message)
+        let claimed = false
+        commit((d) => {
+          const r = d.sessions?.[sessionId]
+          if (!r || r.warnedAt) return
+          r.warnedAt = stamp
+          claimed = true
+        })
+        if (claimed) {
+          event({ kind: 'nudge', level: 'warn', sessionId, pct })
+          try {
+            await deliver(
+              nudgeText('warn', pct, thresholds, Number(pressure?.contextWindow || ownWindow), roomOf(agent).handoffHint),
+              sessionId,
+            )
+          } catch (err) {
+            warn('提醒投不进去：' + err.message)
+          }
         }
-      } else {
-        persist()
       }
       return
     }
 
     if (verdict.level === 'hard') {
+      row = state.sessions[sessionId] || {}
       if (row.handedAt) return
-      // 冷却只该挡「刚刚被这一棒拉起来的新会话」，不该挡住别人。
-      // 真机复验踩到：全局计时器让背靠背的第二场测试等了 361 秒，得到假红。
+      // H-05/H-08：已有未决操作时，源会话绝不再 create/run；只有「从未写过派发意图的 prepared」可以在崩溃后清掉重来。
+      let op = handoffOpOf(sessionId)
+      if (op && op.phase === 'prepared' && !op.runRequestedAt) {
+        commit((d) => {
+          const cur = d.handoffOps?.[sessionId]
+          if (cur && cur.id === op.id && !cur.runRequestedAt) delete d.handoffOps[sessionId]
+        })
+        op = handoffOpOf(sessionId)
+      }
+      if (op && OP_PHASES_OPEN.has(op.phase) && op.phase !== 'prepared') {
+        if (!op.notifiedAt) {
+          commit((d) => {
+            const cur = d.handoffOps?.[sessionId]
+            if (cur && cur.id === op.id && !cur.notifiedAt) cur.notifiedAt = iso()
+          })
+          event({ kind: 'handoff-stuck', level: 'hard', sessionId, opId: op.id, phase: op.phase, to: op.to || null, taskId: op.taskId || null })
+        }
+        return
+      }
       const last = Number(state.lastHandoffAt || 0)
       const isFreshSuccessor = Boolean(state.lastHandoffTo) && row.handedAt === undefined && String(state.lastHandoffTo) === sessionId
       if (isFreshSuccessor && cfg.cooldownSeconds > 0 && last && Date.now() - last < cfg.cooldownSeconds * 1000) {
         event({ kind: 'cooldown', level: 'hard', sessionId, pct, waitSeconds: Math.ceil((cfg.cooldownSeconds * 1000 - (Date.now() - last)) / 1000) })
         return
       }
-      // 1.5.6：会话刚往手工交接目录写过东西 = 可能已经有人在交接；
-      // 自动再起一棒就是 12-04 那次撞车。暂停，等人工确认。
       const clash = collisionOf(sessionId)
       if (clash && cfg.autoStart) {
         event({ kind: 'collision-blocked', level: 'hard', sessionId, dir: clash.dir, tool: clash.tool })
         try {
           await deliver(
-            nudgeText(
-              'hard',
-              pct,
-              thresholds,
-              Number(pressure?.contextWindow || 0),
-              '（检测到手工交接：自动接班已暂停；确认后可用 handoff_now force:true）',
-            ),
+            nudgeText('hard', pct, thresholds, Number(pressure?.contextWindow || ownWindow), '（检测到手工交接：自动接班已暂停；确认后可用 handoff_now force:true）'),
             sessionId,
           )
         } catch {
@@ -1943,75 +2538,61 @@ export function apply(ctx, config = {}) {
         }
         return
       }
-      // 1.5.7：autoStart:false 时硬线只提醒、不记「已交接」，否则下一轮直接 return，
-      // 会话会一路跑到压缩线，而且 handoff_now 也会被 handedAt 挡住。
-      const willStart = cfg.autoStart && !cfg.dryRun
-      if (cfg.dryRun) row.dryRunAt = iso()
-      else if (willStart) {
-        row.handedAt = iso()
-        state.lastHandoffAt = Date.now()
-      } else row.nudgedAt = iso()
-      persist()
-      let out
+      // H-02：autoStart:false 与 dryRun 的「一次性硬线提醒闸」，与 handedAt 完全分开。
+      const mode = cfg.dryRun ? 'dryRun' : !cfg.autoStart ? 'nudge' : ''
+      let gateArmedNow = false
+      if (mode) {
+        const g = state.sessions?.[sessionId]?.hardGate
+        if (g && g.mode === mode && g.chainId === chainId && Number(g.warnPercent) === thresholds.warnPercent && Number(g.hardPercent) === thresholds.hardPercent) return
+        const armedAt = iso()
+        commit((d) => {
+          const r = d.sessions?.[sessionId] || (d.sessions[sessionId] = {})
+          r.hardGate = { mode, chainId, warnPercent: thresholds.warnPercent, hardPercent: thresholds.hardPercent, at: armedAt, docPath: null, deliveredAt: null, tries: 0 }
+          if (mode === 'nudge') r.nudgedAt = armedAt
+          else r.dryRunAt = armedAt
+        })
+        gateArmedNow = true
+      }
+      let out = {}
       try {
-        const basis = basisOf(pressure)
+        const basis = basisOf(pressure, sessionId)
         out = await runHandoff(
-          agent,
-          pressure,
-          pct,
-          `到硬线 ${pct}%（${basis ? `${basis}，` : ''}硬线 ${thresholds.hardPercent}%）`,
-          '',
+          agent, pressure, pct,
+          `到硬线 ${pct}%（${basis ? `${basis}，` : ''}硬线 ${thresholds.hardPercent}%）`, '',
           { thresholds, autoStart: cfg.autoStart, level: 'hard', basis },
-        )
+        ) || {}
       } catch (err) {
-        if (!cfg.dryRun) {
-          delete row.handedAt
-          delete state.lastHandoffAt
-        }
-        event({ kind: 'handoff-failed', level: 'hard', sessionId, pct, error: String(err?.message || err) })
-        persist()
-        return
+        out = { ok: false, stage: 'exception', code: 'exception', error: String(err?.message || err) }
       }
-      if (!out.ok) {
-        // 1.5.4：起棒失败不能留「已交接」——否则下一轮直接 return，会话一路跑到压缩线。
-        if (!cfg.dryRun) {
-          delete row.handedAt
-          delete state.lastHandoffAt
-        }
-        event({ kind: 'handoff-failed', level: 'hard', sessionId, pct })
-        persist()
-        try {
-          await deliver(
-            nudgeText(
-              'hard',
-              pct,
-              thresholds,
-              Number(pressure?.contextWindow || 0),
-              '（自动交接失败，下一轮会重试；也可以手动处理）',
-            ),
-            sessionId,
-          )
-        } catch {
-          /* 提醒投不进去就算了，状态已经撤销 */
+      if (mode && !out.ok) {
+        // 只有 nudge/dryRun 是自动一次性模式；文档都没写成就不算武装，下一轮可重试。
+        commit((d) => {
+          const r = d.sessions?.[sessionId]
+          if (r?.hardGate?.mode === mode && r.hardGate.at === state.sessions?.[sessionId]?.hardGate?.at) delete r.hardGate
+        })
+      }
+      if (out.ok) {
+        if (mode) {
+          commit((d) => {
+            const r = d.sessions?.[sessionId]
+            if (r?.hardGate) {
+              r.hardGate.docPath = out.docPath || ''
+              r.hardGate.deliveredAt = iso()
+              r.hardGate.tries = Number(r.hardGate.tries || 0) + 1
+            }
+          })
         }
         return
       }
-      if (out.to) {
-        row.handoff = {
-          at: iso(),
-          docPath: out.docPath,
-          to: out.to,
-          dryRun: Boolean(out.dryRun),
-          pct,
-          tokens: Number(pressure?.pressureTokens || 0),
-        }
-        state.lastHandoffTo = out.to
+      if (out.code === 'handoff-unknown' || out.stage === 'model' || out.stage === 'finalize' || out.pending) {
+        // 已派发或结果不明：绝不装作「下一轮重试」。状态/告警已由 runHandoff/reconcile 留痕。
+        return
       }
-      persist()
+      event({ kind: 'handoff-failed', level: 'hard', sessionId, pct, stage: out.stage || 'unknown', error: out.error || out.code || '' })
+      // 派发前失败：状态没有 handedAt，下一轮自会重试；不在这里顺手再造一条投递任务（H-03 要求零 schedule 副作用）。
       return
     }
-
-    persist()
+    // ok / unknown：记录已提交；unknown 不动自动硬线闸门的武装状态。
   }
 
   ctx.on('agent/turn-stopping', onTurnStopping)
@@ -2024,6 +2605,9 @@ export function apply(ctx, config = {}) {
     if (!id || !status) return
     agentStatus.set(id, status)
     if (status !== 'running' && pendingOf(id)) schedulePendingArchive(id)
+    if (state.handoffOps && Object.keys(state.handoffOps).length) {
+      void reconcileHandoffOps().catch((err) => warn('交接操作对账失败：' + err.message))
+    }
   })
 
   // ---------------------------------------------------------------- 注册闸门
@@ -2086,6 +2670,9 @@ export function apply(ctx, config = {}) {
         recent: recent.slice(-limit),
         sessions: state.sessions,
         pendingArchives: state.pendingArchives,
+        handoffOps: state.handoffOps || {},
+        stateHealth: stateHealth(),
+        modelGate: modelGateStatus(),
         collisions: [...manualWrites.entries()].map(([sessionId, rec]) => ({ sessionId, ...rec })),
         externalTools,
         coupling,
@@ -2128,7 +2715,9 @@ export function apply(ctx, config = {}) {
       const sid = String(session.id ?? '')
       const snapshot = service.rename(session, title)
       // 1.6.0：接班那一棒的落名是交接自带的，不进链路账本。
-      if (consumeSpawnRename(sid)) persist()
+      if (consumeSpawnRename(sid)) {
+        flushState()
+      }
       else event({ kind: 'tool-rename', sessionId: sid, title })
       return { ok: true, session: sid, title: snapshot?.title ?? title }
     },
@@ -2215,13 +2804,19 @@ export function apply(ctx, config = {}) {
     timeoutMs: 15_000,
     isConcurrencySafe: () => false,
     async execute(args = {}) {
-      const out = relinkHandoff(state.sessions, {
+      const input = {
         from: String(args.from ?? ''),
         to: String(args.to ?? ''),
         note: String(args.note ?? ''),
         at: iso(),
-      })
-      persist()
+      }
+      // 先在副本上验规则（保留 relinkHandoff 原来的精确报错），锁内再对新鲜 draft 落同一刀。
+      const out = relinkHandoff(structuredClone(state.sessions || {}), input)
+      const saved = commit((d) => {
+        if (!d.sessions) d.sessions = {}
+        relinkHandoff(d.sessions, { ...input, at: iso() })
+      }, { strict: true })
+      if (!saved.ok) throw new Error(`chain_relink: state 未写成功（${saved.code}）：${saved.error}`)
       event({ kind: 'chain-relink', ...out })
       return { ok: true, ...out, current: chainsNow(out.fromId).current }
     },
@@ -2269,16 +2864,38 @@ export function apply(ctx, config = {}) {
       if (!session) throw new Error('handoff_now: this call carries no agent session')
       const sessionId = String(session.id || '')
       const pressure = pressureOf(agent)
-      const pct = percentOf(pressure, windowNow(pressure))
-      const row = state.sessions[sessionId] || (state.sessions[sessionId] = {})
       const th = chainThresholds(chainIdFor(sessionId))
+      const ownWindow = windowNow(pressure, sessionId)
+      const judged = judgePressure(pressure, ownWindow, th)
+      const pct = judged.pct
+      rememberSessionCal(sessionId, ownWindow, th.warnPercent, th.hardPercent, chainIdFor(sessionId))
+      const row = state.sessions?.[sessionId] || {}
       if (row.handedAt && !args.force) {
         throw new Error(`handoff_now: 这个会话在 ${row.handedAt} 已经交接过一次了；真要再来一次传 force: true`)
       }
-      if (pct != null && pct < th.warnPercent && !args.force) {
+      if (judged.level === 'ok' && !args.force) {
         throw new Error(
           `handoff_now: 现在 ${pct}%，还没到这条链的 ${th.warnPercent}% 提醒线；确实要现在交就传 force: true`,
         )
+      }
+      let op = handoffOpOf(sessionId)
+      if (op && op.phase === 'prepared' && !op.runRequestedAt) {
+        commit((d) => {
+          const cur = d.handoffOps?.[sessionId]
+          if (cur && cur.id === op.id && !cur.runRequestedAt) delete d.handoffOps[sessionId]
+        })
+        op = handoffOpOf(sessionId)
+      }
+      if (op && OP_PHASES_OPEN.has(op.phase) && op.phase !== 'prepared') {
+        // H-05/H-08：未被确认的交接企图还在，force 也不能再派发一次。
+        if (!op.notifiedAt) {
+          commit((d) => {
+            const cur = d.handoffOps?.[sessionId]
+            if (cur && cur.id === op.id && !cur.notifiedAt) cur.notifiedAt = iso()
+          })
+          event({ kind: 'handoff-stuck', sessionId, opId: op.id, phase: op.phase, to: op.to || null, taskId: op.taskId || null })
+        }
+        return { ok: false, code: 'handoff-pending', stage: 'op', pending: true, to: op.to || '', docPath: op.docPath || '', pct, error: `已有未决交接操作 ${op.id}（${op.phase}）；不重复派发，等对账/重试改指` }
       }
       // 1.1.0 撞棒闸：这个会话刚往手工交接目录写过东西 → 可能已经有人在交接，别再起一棒。
       const clash = collisionOf(sessionId)
@@ -2292,60 +2909,32 @@ export function apply(ctx, config = {}) {
       }
       const reason = String(args.reason || '').trim() || `模型主动交接（${pct == null ? '?' : pct + '%'}）`
       event({ kind: 'handoff-now', sessionId, pct, reason })
-      const wantDry = args.dryRun === true || cfg.dryRun
-      if (!wantDry) {
-        row.handedAt = iso()
-        state.lastHandoffAt = Date.now()
-        persist()
-      }
       let out
       try {
-        out =
-          (await runHandoff(agent, pressure, pct, reason, String(args.summary || ''), {
-            dryRun: args.dryRun === true,
-            thresholds: th,
-            preset: String(args.preset || '').trim(),
-          })) || {}
+        out = (await runHandoff(agent, pressure, pct, reason, String(args.summary || ''), {
+          dryRun: args.dryRun === true,
+          thresholds: th,
+          preset: String(args.preset || '').trim(),
+        })) || {}
       } catch (err) {
-        // 抛错也要把「已交接」撤掉，不然这个会话以后再也调不动 handoff_now。
-        if (!wantDry) {
-          delete row.handedAt
-          delete state.lastHandoffAt
-          persist()
-        }
         event({ kind: 'handoff-now-failed', sessionId, pct, error: String(err?.message || err) })
         throw err
       }
       if (out.dryRun) {
-        row.dryRunAt = iso()
-        persist()
+        const stamp = iso()
+        commit((d) => {
+          if (!d.sessions) d.sessions = {}
+          const r = d.sessions[sessionId] || (d.sessions[sessionId] = {})
+          r.dryRunAt = stamp
+        })
         return { ok: true, dryRun: true, docPath: out.docPath || '', pct }
       }
-      if (out.autoStart === false) {
-        // 配置里关着自动起棒：文档写了，但没人接班。别把这一轮标成交接过。
-        delete row.handedAt
-        persist()
-        return { ok: false, autoStart: false, docPath: out.docPath || '', pct }
-      }
+      if (out.autoStart === false) return { ok: false, autoStart: false, docPath: out.docPath || '', pct }
       if (!out.ok) {
-        // 没起来就别占着「已交接」：留给硬线或下一次重试
-        delete row.handedAt
-        persist()
-        event({ kind: 'handoff-now-failed', sessionId, pct, autoStart: out.autoStart !== false })
-        return { ok: false, docPath: out.docPath || '', to: '', pct, autoStart: out.autoStart !== false }
+        event({ kind: 'handoff-now-failed', sessionId, pct, autoStart: true, code: out.code || '', stage: out.stage || '', error: out.error || '' })
+        return { ok: false, docPath: out.docPath || '', to: out.to || '', pct, code: out.code || '', stage: out.stage || '', error: out.error || '', pending: Boolean(out.pending) }
       }
-      row.handoff = {
-        at: iso(),
-        docPath: out.docPath || '',
-        to: out.to || null,
-        dryRun: false,
-        pct,
-        tokens: Number(pressure?.pressureTokens || 0),
-        now: true,
-      }
-      if (out.to) state.lastHandoffTo = out.to
-      persist()
-      return { ok: Boolean(out.to), docPath: out.docPath || '', to: out.to || '', pct }
+      return { ok: Boolean(out.to), docPath: out.docPath || '', to: out.to || '', pct, presetCheck: out.presetCheck || null }
     },
   })
 
@@ -2465,8 +3054,23 @@ export function apply(ctx, config = {}) {
         const items = recent
           .filter((r) => r && r.kind === 'archived' && r.to)
           .slice(-10)
-          .map((r) => ({ from: String(r.sessionId || ''), to: String(r.to || ''), at: r.at }))
-        return sendJson(res, 200, { ok: true, items })
+          .map((r) => ({ seq: Number(r.seq) || 0, from: String(r.sessionId || ''), to: String(r.to || ''), at: r.at }))
+        return sendJson(res, 200, { ok: true, cursor: focusSeq, items })
+      }
+      // F-01：验收/排错用的内存 ring（≤100 条）。不落盘、非常态接口、验收完可静默关闭或撤除。
+      if (method === 'POST' && p === '/focus-trace') {
+        try {
+          const body = await readBody(req)
+          const rec = { receivedAt: iso(), ...(body && typeof body === 'object' && !Array.isArray(body) ? body : {}) }
+          focusTrace.push(rec)
+          while (focusTrace.length > 100) focusTrace.shift()
+        } catch {
+          /* trace 失败绝不影响业务 */
+        }
+        return sendJson(res, 200, { ok: true })
+      }
+      if (method === 'GET' && p === '/focus-trace') {
+        return sendJson(res, 200, { ok: true, items: focusTrace.slice(-100) })
       }
       // 备注：{ chainId, text }，空文本等于删掉这条。备注属于「链」，不属于单个会话。
       if (method === 'POST' && p === '/note') {
@@ -2494,15 +3098,18 @@ export function apply(ctx, config = {}) {
         const body = await readBody(req)
         // 1.4.1：顶部「恢复全局默认」——所有链回到出厂值（50/55），一条都不留。
         if (body.scope === 'all') {
-          for (const [id, s] of Object.entries(state.chainSettings || {})) {
-            if (!s || typeof s !== 'object') continue
-            delete s.warnPercent
-            delete s.hardPercent
-            delete s.defaults
-            if (!s.preset && !s.viewMode) delete state.chainSettings[id]
-          }
-          delete state.globalDefaults
-          persist()
+          const saved = commit((d) => {
+            if (!d.chainSettings) d.chainSettings = {}
+            for (const [id, s] of Object.entries(d.chainSettings)) {
+              if (!s || typeof s !== 'object') continue
+              delete s.warnPercent
+              delete s.hardPercent
+              delete s.defaults
+              if (!s.preset && !s.viewMode) delete d.chainSettings[id]
+            }
+            delete d.globalDefaults
+          }, { strict: true })
+          if (!saved.ok) return sendJson(res, 503, { ok: false, error: '阈值恢复默认未落盘：' + saved.error })
           event({ kind: 'defaults-reset-all' })
           return sendJson(res, 200, { ok: true, defaults: defaultsNow() })
         }
@@ -2569,8 +3176,11 @@ export function apply(ctx, config = {}) {
           else next.preset = wanted
         }
         next.updatedAt = iso()
-        state.chainSettings[chainId] = next
-        persist()
+        const saved = commit((d) => {
+          if (!d.chainSettings) d.chainSettings = {}
+          d.chainSettings[chainId] = next
+        }, { strict: true })
+        if (!saved.ok) return sendJson(res, 503, { ok: false, error: '阈值设置未落盘：' + saved.error })
         event({ kind: 'chain-settings', chainId, preset: chainPreset(chainId), viewMode: chainViewMode(chainId) })
         return sendJson(res, 200, {
           ok: true,
@@ -2687,11 +3297,7 @@ export function apply(ctx, config = {}) {
     ctx.effect(() => {
       let disposed = false
       let handle = null
-      registerPressureProjection(ctx, cfg, log, () => ({
-        window: windowNow(),
-        warn: lastWarnPercent,
-        hard: lastHardPercent,
-      }))
+      registerPressureProjection(ctx, cfg, log, (sessionId) => calibrationFor(sessionId))
         .then((h) => {
           handle = h
           if (disposed && h?.dispose) void h.dispose()
@@ -2716,24 +3322,49 @@ export function apply(ctx, config = {}) {
   // 先巡一遍（进程已经被换掉 = 那几轮肯定早就结束了），之后每分钟兜一遍。
   const sweepTimer = setInterval(() => {
     try {
+      flushState()
       sweepPendingArchives()
+      void recoverModelGate().catch((err) => warn('模型闸恢复巡检失败：' + err.message))
+      void reconcileHandoffOps().catch((err) => warn('交接操作对账失败：' + err.message))
     } catch (err) {
       warn('待归档巡检失败：' + err.message)
     }
   }, 60_000)
   if (typeof sweepTimer?.unref === 'function') sweepTimer.unref()
+  // H-12 的明确要求：约 30 秒扫一次模型闸 WAL；H-01 dirty 补丁也在同一处顺手重试。
+  const maintainTimer = setInterval(() => {
+    try {
+      flushState()
+      void recoverModelGate().catch((err) => warn('模型闸恢复巡检失败：' + err.message))
+      void reconcileHandoffOps().catch((err) => warn('交接操作对账失败：' + err.message))
+    } catch (err) {
+      warn('周期维护失败：' + err.message)
+    }
+  }, 30_000)
+  if (typeof maintainTimer?.unref === 'function') maintainTimer.unref()
   const warmSweep = setTimeout(() => {
     try {
+      flushState()
       sweepPendingArchives()
+      void recoverModelGate().catch((err) => warn('模型闸恢复巡检失败：' + err.message))
+      void reconcileHandoffOps().catch((err) => warn('交接操作对账失败：' + err.message))
     } catch {
       /* ignore */
     }
   }, 4000)
   if (typeof warmSweep?.unref === 'function') warmSweep.unref()
+  // 启动即对账：先恢复可能残留的模型钉，再推进未决交接收尾；两者都异步、失败只告警。
+  void recoverModelGate().catch((err) => warn('启动模型闸恢复失败：' + err.message))
+  void reconcileHandoffOps().catch((err) => warn('启动交接对账失败：' + err.message))
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
       try {
         clearInterval(sweepTimer)
+      } catch {
+        /* ignore */
+      }
+      try {
+        clearInterval(maintainTimer)
       } catch {
         /* ignore */
       }

@@ -1,5 +1,17 @@
 # 变更日志
 
+## 1.9.0 — 2026-12-15
+
+**CHG-TORCH-2605：按质检报告做一轮硬化——修 13 项 P1＋L-05＋真机焦点延迟 F-01；H-10 仍记 P1、延后另单。**
+
+- **状态与原子写（H-01）**：新增 `lib/state.js`。所有 state 写走锁内「重读盘→新鲜 draft 修改→rev+1→随机临时文件 wx/fsync/rename/回读校验」；租约锁校验 token，可回收死锁/过期锁，旧 holder 迟到不能覆盖或解锁。写失败 strict 明确报错；自动路径保留内存 dirty 队列重试，`handoff_status.stateHealth` 可见。只协调共用同库且守协议的 torch 实例，不护宿主文件/旧版进程。
+- **硬线与兼容（H-02/H-09/H-11/L-05）**：`autoStart:false`/`dryRun` 的硬线一次性提醒闸独立于 `handedAt`（回落或改阈值才重来）；peer 原值落 `coupling.peer`，原 off 不认领、原缺字段还原为删键、不猜 auto；窗口/阈值改按会话校准，投影 v2 带 sessionId；判级吃未舍入比例（274999/500000 仍 warn，275000 才 hard）。
+- **交接工作流（H-03～H-08）**：文档一次验证写全，失败 fail-closed 零副作用；后继只认宿主显式 id；`handoffOps` WAL 先写派发意图，`schedule.run` 至多一次，pending/抛错/无 id 进 unknown 卡住可见、不自动重试、force 不能越过；确认后对账补账；改指失败不归档、只补失败项；普通归档失败只退避且始终 `stopActivity:false`，不误强停。
+- **模型闸（H-12）**：`model-pin.json` 独立 WAL＋租约锁；先落原值/目标，再改全局默认，确认接班即还原并回读；还原失败 retry/restore-pending；启动/30s 恢复只接管过期锁，第三方当前值不覆盖。仍只缓解：崩溃到下次恢复间新会话可能继承钉值；根治要宿主支持创建时指定模型。
+- **路径与测试（L-01/L-02）**：配 roomRoot 时空/未知 cwd fail-closed，不写房主或 STORE_DIR 兜底；CAPA-006 事件断言改为逐行解析、恰好一条且 level/basis/docPath 全核，五种坏输入自校验必红。
+- **焦点延迟（F-01，代码级）**：`/focus` 返回单调 `seq/cursor`；客户端单飞轮询、只认 seq，dock 卸载立即探测并短退避，隐藏期事件不补跳，openSession 异常接住。新增仅验收的内存 `/focus-trace`（ring ≤100、不落盘、非常态接口）。**真机 ≤1.5s 需下一次自然换棒 trace 复测；本次未宣称真机通过。**
+- **没有修**：H-10（报告定级 P1，跨插件所有权＋DSH 未启时恢复）延后另单；其余 P2/P3 未夹带。测试：单测 43→83（含 state 14、focus 24）、smoke 61→74；全套 157 条 0 FAIL。**装上新版需要重启 DSH。**
+
 ## 1.8.0 — 2026-12-14
 
 **两件事：交接别再给新会话灌一串 `[SCHEDULE CHANGE]`；归档后把对话焦点递给接班人。**

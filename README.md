@@ -91,6 +91,8 @@ successor session automatically at the hard line. Thresholds are percentages of 
     modelProvider: ''   # 与 model 配套
     reasoningEffort: '' # 思考强度；空 = 不钉
     inheritModel: true  # 没固定钉时，接班棒继承源会话此刻的模型；false = 跟当时的全局默认
+    modelPinMaxMs: 30000 # 等调度器交出明确接班 id 的最长时间；到点必须还原全局默认
+    modelPinLeaseMs: 60000 # model-pin.json 的 owner 租约；活锁不抢，过期才允许恢复接管
     readHint: ''        # 可选：接班时先读什么（项目自己的启动约定）
     handoffHint: ''     # 可选：提醒线里“怎么写交接”的那一句
     roomRoot: ''        # 房主协议适用范围；空 = 不校验（老行为）
@@ -167,6 +169,7 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 ## 它会写什么
 
 - `storages/dsh-torch/state.json` —— 每棒的百分比、交接边、每链阈值
+- `storages/dsh-torch/model-pin.json` —— 模型闸 WAL（原值/钉值/owner 租约；正常还原后 gate 清空）
 - `storages/dsh-torch/events.jsonl` —— 最近发生过什么
 - `storages/dsh-torch/notes.json` —— 链备注
 - `handoffDir` 下的交接文档（默认 `storages/dsh-torch/handoffs`）
@@ -176,7 +179,8 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 ## 安全与数据
 
 - **不联网、不开子进程**；HTTP 只有同源的 `/api/dsh-torch/*`，需要 DSH 自己的登录态。
-- **写盘原子化**：`state.json` / `notes.json` / peer 的 `settings.json` 先写临时文件再 rename，权限 `0600`。
+- **写盘原子化**：`state.json` 经锁内重读、`rev+1`、随机临时文件 `wx`/fsync/rename/回读校验；`notes.json` / peer 的 `settings.json` 也走已验证原子写，POSIX 权限 `0600`。
+- **多进程范围（1.9.0 H-01）**：`state.json.lock` 的租约/owner token 只协调**共用同一状态文件且遵守协议的 torch 实例**；宿主自己的 workspace/projcache、别的工具或旧版插件不在此保证内，也不是跨主机强一致。写失败在 `handoff_status.stateHealth` 可见；自动路径的内存 dirty 队列进程死会丢（不冒充持久 outbox）。
 - **面板输入校验**：`chainId` 只收 `[A-Za-z0-9_-]`、≤64 字符；`__proto__`、`constructor`、带路径的键直接 400。
 - **交接文档含对话内容**（上一轮最后一段输出、会话标题、工作区路径）：`handoffs/` 按敏感目录对待，
   别提交到公开仓库；`handoffRetentionDays` 可以按天清理。
@@ -196,6 +200,12 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
   等于把委派掐在半路。
 - DSH 压缩线是按 `dsh-compaction-basic` 的默认参数算的展示值；profile 真改过压缩参数时以 DSH 为准。
 - 链路图不另存真相：`state.json` 里的交接边就是唯一来源，删了它历史就没了。
+- **交接到不确定结果时宁可停住（H-05/H-08）**：宿主 schedule 没有幂等键。每个源会话至多派发一次 `run`；结果 pending/抛错/无明确 id 会停 `handoffOps[source].phase='unknown'`，不自动重试、不释放闸门、`force` 也不越过，只精确对账已知 id 并告警。确认接班后才写 `handedAt`/边/待归档；改指失败停在 `retarget-failed`，不归档，恢复后只重试仍指向旧会话的项。普通归档失败只退避重试且 `stopActivity:false`；仅 deadline/显式强制才可强停。
+- **模型闸只缓解、未根治（H-12）**：宿主创建会话时不能按会话指定模型，本版仍借全局默认。`model-pin.json` 先落 intent 再改默认，确认接班即回读还原；还原失败留 retry/restore-pending；进程死/租约过期由下个实例恢复，当前是第三方值则标 `orphaned` 不覆盖。**崩溃到下次启动恢复之间，新开会话仍可能继承钉值；活锁被占时本轮连建会话都不做（`model-pin-busy`），不是只放弃钉模型。**
+- **peer 耦合（H-09）**：只写 `coupling.peer` 记住原值/原字段是否存在；原本 off 不认领，原本无字段则真卸载删键，不猜 auto。崩溃/强杀或 DSH 未启时卸载后的恢复（H-10，报告定级 P1）**本版未做、延后另单**。
+- **带 roomRoot 但 cwd 缺失/异常**：未知归属 fail-closed，不写房主 handoffDir，也不回退 `storages/handoffs`；只有已知屋外路人能写自己的 `<cwd>/.dsh/handoff`。
+- **焦点跟随后端（F-01）**：`/focus` 新增 `seq/cursor`；`/focus-trace` 是**仅验收/排错**的内存 ring（≤100 条），不落盘、不构成对外常态接口、验收后可静默关闭或撤除。客户端卸载立即探测、单飞轮询、隐藏期归档不补跳；假时钟测试不等同真机 ≤1.5s，真机需下一次自然换棒 trace 复测并单列主线程 Long Task。
+- **H-10 延后说明**：跨插件持久设置所有权＋启动补偿（含 DSH 未启时卸载）是独立设计；仍记报告原级 P1，不计入本版已修数（13 项 P1＋L-05＋F-01）。
 
 ## License
 

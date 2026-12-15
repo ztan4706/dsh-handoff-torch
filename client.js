@@ -27,27 +27,17 @@ window.__ModuleLoader__.load({
     const jget = (p) => jfetch(p)
     const jpost = (p, body) => jfetch(p, { method: 'POST', body: JSON.stringify(body || {}) })
 
-    // 归档后把对话焦点递给接班会话（1.8.0 / CHG-TORCH-2604）。
+    // 归档后把对话焦点递给接班会话（1.8.0 / CHG-TORCH-2604；1.9.0 / CHG-TORCH-2605 F-01 硬化）。
     // 只有「正在看旧会话」的那一端才跳：别的端不跳，人停在别的面板也不跳。
-    const FOCUS_GRACE_MS = 4000
+    // 默认节奏：1.2s 单飞轮询；dock 卸载立即探测，再在绝对释放窗口内短退避重试。
     const FOCUS_POLL_MS = 1200
-    const focus = { id: '', timer: null }
-    const markFocus = (id) => {
-      if (!id) return
-      focus.id = id
-      if (focus.timer) {
-        clearTimeout(focus.timer)
-        focus.timer = null
-      }
-    }
-    const releaseFocus = (id) => {
-      if (focus.id !== id) return
-      if (focus.timer) clearTimeout(focus.timer)
-      // 归档那一瞬间会先卸挂再回默认页，立刻清空就判不到「人在旧会话上」了。
-      focus.timer = setTimeout(() => {
-        if (focus.id === id) focus.id = ''
-      }, FOCUS_GRACE_MS)
-    }
+    const FOCUS_RELEASE_WINDOW_MS = 5000
+    const FOCUS_RETRY_MS = [150, 400, 800]
+    const FOCUS_TRACE_LIMIT = 100
+    const FOCUS_CONFIRM_RETRY_MS = [100, 300, 800]
+    // apply 时接到真正在跑的那个 follower；组件挂载/卸载只经过这两个入口。
+    let markFocus = () => {}
+    let releaseFocus = () => {}
 
     // 竖排时间线：在役在最上面，往下越来越旧。
     // 横排到十几棒就得左右拖，几十棒时一条线拖出去几屏；竖排跟聊天记录一样往下滚。
@@ -820,7 +810,568 @@ window.__ModuleLoader__.load({
       })
     }
 
+    // ------------------------------------------------------------ 焦点跟随控制器
+    // F-01（CHG-TORCH-2605）：可注入时钟/IO 的同一份逻辑核，apply 与 _test 共用。
+    function createFocusFollower(opts = {}) {
+      const now = typeof opts.now === 'function'
+        ? opts.now
+        : (typeof performance !== 'undefined' && typeof performance.now === 'function' ? () => performance.now() : () => Date.now())
+      const epochNow = typeof opts.epochNow === 'function' ? opts.epochNow : () => Date.now()
+      const setT = typeof opts.setTimeout === 'function' ? opts.setTimeout : (fn, ms) => setTimeout(fn, ms)
+      const clearT = typeof opts.clearTimeout === 'function' ? opts.clearTimeout : (id) => clearTimeout(id)
+      const fetchFocus = typeof opts.fetch === 'function' ? opts.fetch : () => jget('/focus')
+      const getLayout = typeof opts.getLayout === 'function'
+        ? opts.getLayout
+        : (typeof opts.layout === 'function' ? opts.layout : () => opts.layout)
+      const getUiWorkspace = typeof opts.getUiWorkspace === 'function'
+        ? opts.getUiWorkspace
+        : (typeof opts.uiWorkspace === 'function' ? opts.uiWorkspace : () => opts.uiWorkspace)
+      const getDocument = typeof opts.getDocument === 'function'
+        ? opts.getDocument
+        : () => (opts.document !== undefined ? opts.document : (typeof document !== 'undefined' ? document : null))
+      const runOpenSession = typeof opts.openSession === 'function'
+        ? opts.openSession
+        : () => { throw new Error('openSession 不可用') }
+      const traceInjected = typeof opts.trace === 'function' ? opts.trace : null
+      const traceRing = []
+
+      const errText = (err) => {
+        try { return String(err && err.message !== undefined ? err.message : err).slice(0, 240) } catch { return 'error' }
+      }
+      const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+      const str = (v) => (typeof v === 'string' ? v : '')
+
+      // trace 只进内存 ring（≤100）；注入 trace 或默认 fire-and-forget POST；任何异常都静默、不 await。
+      function emit(type, fields) {
+        const entry = { type, ...(fields || {}), tClient: now(), tEpoch: epochNow() }
+        try {
+          traceRing.push(entry)
+          if (traceRing.length > FOCUS_TRACE_LIMIT) traceRing.splice(0, traceRing.length - FOCUS_TRACE_LIMIT)
+        } catch { /* 内存 ring 也不能影响跳转 */ }
+        try {
+          if (traceInjected) {
+            const r = traceInjected(entry)
+            if (r && typeof r.then === 'function') r.then(() => {}, () => {})
+            return
+          }
+          const post = typeof opts.postTrace === 'function'
+            ? (e) => opts.postTrace(e)
+            : (typeof fetch === 'function'
+                ? (e) => fetch(API + '/focus-trace', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify(e),
+                  })
+                : null)
+          if (!post) return
+          const r = post(entry)
+          if (r && typeof r.then === 'function') r.then(() => {}, () => {})
+        } catch { /* trace 失败完全静默 */ }
+      }
+
+      // 验收用：uiWorkspace.selection 是宿主真实的响应式存储；读不到就报 readable:false，不编。
+      function readWorkspaceSelection() {
+        try {
+          const ws = getUiWorkspace()
+          const store = ws && ws.selection
+          if (!store || typeof store.getSnapshot !== 'function') return { readable: false, selection: null }
+          const snap = store.getSnapshot()
+          if (!snap || typeof snap !== 'object') return { readable: false, selection: null }
+          const sid = typeof snap.sessionId === 'string' && snap.sessionId ? snap.sessionId : null
+          return { readable: true, selection: sid }
+        } catch {
+          return { readable: false, selection: null }
+        }
+      }
+
+      // 约定（问鲸 2604 备考 1）：对话页时 layout.panelInfo.activePanelId 为 null 或 'conversation'；
+      // 设置/插件页是各自的 panel id。读不到面板信息时不跳（fail-closed），避免在设置页误跳。
+      function readPanel() {
+        try {
+          const layout = getLayout()
+          if (!layout || !layout.panelInfo || typeof layout.panelInfo.getSnapshot !== 'function') {
+            return { readable: false, activePanelId: undefined }
+          }
+          const snap = layout.panelInfo.getSnapshot()
+          if (!snap || typeof snap !== 'object') return { readable: false, activePanelId: undefined }
+          return { readable: true, activePanelId: snap.activePanelId }
+        } catch {
+          return { readable: false, activePanelId: undefined }
+        }
+      }
+      function panelIsConversation(panel) {
+        return panel.readable && (panel.activePanelId === null || panel.activePanelId === undefined || panel.activePanelId === 'conversation')
+      }
+      function leftFor(cand) {
+        if (!cand) return null
+        const ws = readWorkspaceSelection()
+        // selection 为 null/{} 是归档后回默认页，不等于「明确看别的会话」；只有明确是另一个 id 才算离开。
+        if (ws.readable && ws.selection && ws.selection !== cand.id) return ws.selection
+        return null
+      }
+
+      let destroyed = false
+      let inFlight = false
+      let pollTimer = null
+      let probeQueued = false
+      let hasBaseline = false
+      let lastSeq = null
+      let resync = true
+      let dockId = ''
+      let dockGen = 0
+      let deferred = null
+      let candidate = null
+      const retryTimers = new Set()
+      let viewEpoch = 0
+      let wasHidden = false
+      let confirm = null
+      let listenerDoc = null
+
+      function readHidden() {
+        try {
+          const doc = getDocument()
+          return !!(doc && doc.hidden)
+        } catch {
+          return false
+        }
+      }
+
+      function clearRetries() {
+        for (const id of retryTimers) {
+          try { clearT(id) } catch { /* noop */ }
+        }
+        retryTimers.clear()
+      }
+
+      function clearConfirmTimer() {
+        if (confirm && confirm.timer !== null) {
+          try { clearT(confirm.timer) } catch { /* noop */ }
+          confirm.timer = null
+        }
+      }
+
+      function cancelCandidate() {
+        candidate = null
+        probeQueued = false
+        clearRetries()
+      }
+
+      function pruneCandidate() {
+        // 到期只做惰性清理：不存在「先到期的 clear timer 把 id 清掉，后来的 tick 永远判不到」。
+        if (candidate && now() > candidate.deadline) cancelCandidate()
+      }
+
+      // 只在隐藏/恢复的边界动 epoch：隐藏前发起、恢复后才回来的旧响应必须丢掉，不能让隐藏期事件漏成新事件。
+      function syncVisibility() {
+        const hidden = readHidden()
+        if (hidden) {
+          if (!wasHidden) {
+            wasHidden = true
+            viewEpoch += 1
+            resync = true
+            deferred = null
+            cancelCandidate()
+          }
+        } else if (wasHidden) {
+          wasHidden = false
+          viewEpoch += 1
+          resync = true
+          deferred = null
+          cancelCandidate()
+        }
+        return hidden
+      }
+
+      function scheduleNext(ms) {
+        if (destroyed || inFlight || pollTimer !== null) return
+        pollTimer = setT(() => {
+          pollTimer = null
+          startPoll()
+        }, ms)
+      }
+
+      function requestProbe() {
+        if (destroyed) return
+        if (syncVisibility()) {
+          resync = true
+          return
+        }
+        pruneCandidate()
+        if (inFlight) {
+          probeQueued = true
+          return
+        }
+        if (pollTimer !== null) {
+          try { clearT(pollTimer) } catch { /* noop */ }
+          pollTimer = null
+        }
+        startPoll()
+      }
+
+      function scheduleRetries(id) {
+        clearRetries()
+        for (const ms of FOCUS_RETRY_MS) {
+          const tid = setT(() => {
+            retryTimers.delete(tid)
+            if (destroyed || !candidate || candidate.id !== id) return
+            if (now() > candidate.deadline) {
+              cancelCandidate()
+              return
+            }
+            if (syncVisibility()) return
+            requestProbe()
+          }, ms)
+          retryTimers.add(tid)
+        }
+      }
+
+      function startVisibleConfirm(to) {
+        if (destroyed) return
+        if (confirm) clearConfirmTimer()
+        confirm = { to, attempts: 0, timer: null }
+        checkVisibleConfirm()
+      }
+
+      function checkVisibleConfirm() {
+        const c = confirm
+        if (!c || destroyed) return
+        c.timer = null
+        const wsInfo = readWorkspaceSelection()
+        const panel = readPanel()
+        const panelFields = panel.readable ? { panel: panel.activePanelId === undefined ? null : panel.activePanelId, panelReadable: true } : { panelReadable: false }
+        if (!wsInfo.readable) {
+          emit('visible-confirm', { to: c.to, readable: false, selection: null, confirmed: false, ...panelFields })
+          confirm = null
+          return
+        }
+        if (wsInfo.selection === c.to) {
+          emit('visible-confirm', { to: c.to, readable: true, selection: wsInfo.selection, confirmed: true, ...panelFields })
+          confirm = null
+          return
+        }
+        if (c.attempts >= FOCUS_CONFIRM_RETRY_MS.length) {
+          emit('visible-confirm', { to: c.to, readable: true, selection: wsInfo.selection, confirmed: false, ...panelFields })
+          confirm = null
+          return
+        }
+        const delay = FOCUS_CONFIRM_RETRY_MS[c.attempts]
+        c.attempts += 1
+        c.timer = setT(() => {
+          if (confirm !== c || destroyed) return
+          c.timer = null
+          checkVisibleConfirm()
+        }, delay)
+      }
+
+      function invokeOpenSession(to, meta) {
+        emit('call', { to, from: meta.from, seq: meta.seq })
+        let out
+        try {
+          out = runOpenSession(to)
+        } catch (err) {
+          emit('return', { ok: false, to, from: meta.from, seq: meta.seq, error: errText(err) })
+          return
+        }
+        let thenable = false
+        try {
+          thenable = !!out && (typeof out === 'object' || typeof out === 'function') && typeof out.then === 'function'
+        } catch (err) {
+          emit('return', { ok: false, to, from: meta.from, seq: meta.seq, error: errText(err) })
+          return
+        }
+        if (thenable) {
+          Promise.resolve(out).then(
+            () => {
+              if (destroyed) return
+              emit('return', { ok: true, async: true, to, from: meta.from, seq: meta.seq })
+              startVisibleConfirm(to)
+            },
+            (err) => {
+              if (destroyed) return
+              emit('return', { ok: false, async: true, to, from: meta.from, seq: meta.seq, error: errText(err) })
+            },
+          ).catch(() => {})
+        } else {
+          emit('return', { ok: true, to, from: meta.from, seq: meta.seq })
+          startVisibleConfirm(to)
+        }
+      }
+
+      function handleData(data, epoch) {
+        if (destroyed) return
+        const hidden = syncVisibility()
+        // 隐藏期间或隐藏前发起的响应：不消费、不推进，恢复可见后从最新的服务端 cursor 重设基线。
+        if (hidden || epoch !== viewEpoch) return
+        pruneCandidate()
+        if (!data || data.ok === false || !Array.isArray(data.items)) {
+          emit('poll', {
+            ok: false,
+            error: 'bad response',
+            cursor: num(data && data.cursor),
+            items: data && Array.isArray(data.items) ? data.items.length : null,
+            lastSeq,
+          })
+          return
+        }
+        const items = data.items
+        const serverCursor = num(data.cursor)
+        let maxItemSeq = null
+        for (const it of items) {
+          const s = it && num(it.seq)
+          if (s !== null && (maxItemSeq === null || s > maxItemSeq)) maxItemSeq = s
+        }
+        const before = lastSeq
+        const baseline = !hasBaseline
+        const resyncing = !baseline && resync
+        const newCursor = baseline
+          ? Math.max(serverCursor === null ? 0 : serverCursor, maxItemSeq === null ? 0 : maxItemSeq)
+          : Math.max(before === null ? 0 : before, serverCursor === null ? 0 : serverCursor, maxItemSeq === null ? 0 : maxItemSeq)
+        const hasNew = items.some((it) => {
+          const s = it && num(it.seq)
+          return s !== null && (before === null || s > before)
+        })
+        const relevant = baseline || resyncing || hasNew || (serverCursor !== null && serverCursor !== before)
+        if (relevant) {
+          // 只记基线/重同步/有新游标或新事件的 poll，安静轮询不刷掉 100 条 ring。
+          emit('poll', { seq: maxItemSeq, cursor: serverCursor, items: items.length, lastSeq: before, baseline, resync: resyncing })
+        }
+        if (baseline) {
+          hasBaseline = true
+          lastSeq = newCursor
+          resync = false
+          return
+        }
+        if (resyncing) {
+          // 隐藏/恢复期间（以及跨可见性边界的旧响应）已落账的归档只 consume，不补跳。
+          lastSeq = newCursor
+          resync = false
+          cancelCandidate()
+          return
+        }
+
+        if (candidate) {
+          const left = leftFor(candidate)
+          if (left) {
+            emit('decide', { action: 'skip', reason: 'left', candidate: candidate.id, selection: left })
+            cancelCandidate()
+          }
+        }
+
+        let handled = false
+        const seenSeq = new Set()
+        for (const it of items) {
+          if (handled) break
+          if (!it || typeof it !== 'object') continue
+          const seq = num(it.seq)
+          if (seq === null || (before !== null && seq <= before)) continue
+          if (seenSeq.has(seq)) continue
+          seenSeq.add(seq)
+          const from = str(it.from)
+          const to = str(it.to)
+          emit('detect', { seq, from, to })
+
+          if (candidate && from === candidate.id && to) {
+            if (now() > candidate.deadline) {
+              emit('decide', { action: 'skip', reason: 'expired', seq, from, to })
+              cancelCandidate()
+              continue
+            }
+            const left = leftFor(candidate)
+            if (left) {
+              emit('decide', { action: 'skip', reason: 'left', seq, from, to, candidate: candidate.id, selection: left })
+              cancelCandidate()
+              continue
+            }
+            const panel = readPanel()
+            if (!panelIsConversation(panel)) {
+              emit('decide', {
+                action: 'skip',
+                reason: panel.readable ? 'panel' : 'panel-unknown',
+                seq,
+                from,
+                to,
+                ...(panel.readable ? { panel: panel.activePanelId === undefined ? null : panel.activePanelId } : {}),
+              })
+              cancelCandidate()
+              continue
+            }
+            emit('decide', { action: 'call', to, seq, from })
+            lastSeq = Math.max(lastSeq === null ? 0 : lastSeq, seq)
+            handled = true
+            cancelCandidate()
+            invokeOpenSession(to, { seq, from })
+            break
+          }
+
+          // dock 还挂着（归档事件先于卸载被这一轮轮询看到）：先记在这个 dock 世代名下，
+          // releaseFocus 时同一世代才立刻判；新 dock 挂载/重挂会连同候选一起丢掉它。
+          if (!candidate && dockId && from === dockId && to) {
+            if (!deferred || deferred.gen !== dockGen) deferred = { id: dockId, gen: dockGen, seq, from, to }
+            emit('decide', { action: 'skip', reason: 'dock-mounted', seq, from, to })
+            continue
+          }
+          let reason = 'no-candidate'
+          if (candidate) {
+            if (from !== candidate.id) reason = 'from-mismatch'
+            else if (!to) reason = 'no-to'
+          } else if (dockId) {
+            reason = from !== dockId ? 'from-mismatch' : 'no-to'
+          }
+          emit('decide', { action: 'skip', reason, seq, from, to })
+        }
+        lastSeq = Math.max(lastSeq === null ? 0 : lastSeq, newCursor)
+      }
+
+      function startPoll() {
+        if (destroyed || inFlight) return
+        if (pollTimer !== null) {
+          try { clearT(pollTimer) } catch { /* noop */ }
+          pollTimer = null
+        }
+        if (syncVisibility()) {
+          resync = true
+          scheduleNext(FOCUS_POLL_MS)
+          return
+        }
+        pruneCandidate()
+        inFlight = true
+        const epoch = viewEpoch
+        void (async () => {
+          let data
+          let failure = null
+          try {
+            data = await fetchFocus()
+          } catch (err) {
+            failure = err
+          }
+          try {
+            if (destroyed) return
+            if (failure) {
+              // 失败绝不丢 lastSeq、不推进 seen；finally 仍按原 interval 继续可重试。
+              emit('poll', { ok: false, error: errText(failure), lastSeq })
+            } else {
+              handleData(data, epoch)
+            }
+          } catch (err) {
+            emit('poll', { ok: false, error: 'internal: ' + errText(err), lastSeq })
+          } finally {
+            inFlight = false
+            if (destroyed) return
+            if (probeQueued) {
+              probeQueued = false
+              startPoll()
+            } else {
+              scheduleNext(FOCUS_POLL_MS)
+            }
+          }
+        })()
+      }
+
+      function markFocus(id) {
+        if (destroyed || typeof id !== 'string' || !id) return
+        dockGen += 1
+        deferred = null
+        // 不同 id 或同 id 重新挂载：旧候选、它的重试定时器、遗留的待判事件全部作废。
+        cancelCandidate()
+        dockId = id
+      }
+
+      function releaseFocus(id) {
+        if (destroyed || typeof id !== 'string' || !id || dockId !== id) return
+        dockId = ''
+        const held = deferred && deferred.id === id && deferred.gen === dockGen ? deferred : null
+        deferred = null
+        const hidden = syncVisibility()
+        const releasedAt = now()
+        emit('released', { id })
+        if (hidden) {
+          resync = true
+          cancelCandidate()
+          return
+        }
+        cancelCandidate()
+        candidate = { id, releasedAt, deadline: releasedAt + FOCUS_RELEASE_WINDOW_MS }
+        scheduleRetries(id)
+        requestProbe()
+        if (held && candidate && candidate.id === id) {
+          // 事件已在挂载期间看到；这里立即判一次（仍然要过面板/离开检查），release 的 fetch 照样发。
+          if (now() > candidate.deadline) {
+            cancelCandidate()
+            return
+          }
+          const left = leftFor(candidate)
+          if (left) {
+            emit('decide', { action: 'skip', reason: 'left', seq: held.seq, from: held.from, to: held.to, candidate: id, selection: left })
+            cancelCandidate()
+            return
+          }
+          const panel = readPanel()
+          if (!panelIsConversation(panel)) {
+            emit('decide', {
+              action: 'skip',
+              reason: panel.readable ? 'panel' : 'panel-unknown',
+              seq: held.seq,
+              from: held.from,
+              to: held.to,
+              ...(panel.readable ? { panel: panel.activePanelId === undefined ? null : panel.activePanelId } : {}),
+            })
+            cancelCandidate()
+            return
+          }
+          emit('decide', { action: 'call', to: held.to, seq: held.seq, from: held.from })
+          lastSeq = Math.max(lastSeq === null ? 0 : lastSeq, held.seq)
+          cancelCandidate()
+          invokeOpenSession(held.to, { seq: held.seq, from: held.from })
+        }
+      }
+
+      function onVisibilityChange() {
+        if (destroyed) return
+        const was = wasHidden
+        const hidden = readHidden()
+        syncVisibility()
+        if (!hidden && was) requestProbe()
+      }
+
+      function destroy() {
+        if (destroyed) return
+        destroyed = true
+        if (pollTimer !== null) {
+          try { clearT(pollTimer) } catch { /* noop */ }
+          pollTimer = null
+        }
+        clearRetries()
+        probeQueued = false
+        candidate = null
+        if (confirm) clearConfirmTimer()
+        confirm = null
+        if (listenerDoc && typeof listenerDoc.removeEventListener === 'function') {
+          try { listenerDoc.removeEventListener('visibilitychange', onVisibilityChange) } catch { /* noop */ }
+        }
+      }
+
+      wasHidden = readHidden()
+      try {
+        listenerDoc = getDocument()
+        if (listenerDoc && typeof listenerDoc.addEventListener === 'function') {
+          listenerDoc.addEventListener('visibilitychange', onVisibilityChange)
+        }
+      } catch {
+        listenerDoc = null
+      }
+      startPoll()
+
+      return {
+        markFocus,
+        releaseFocus,
+        destroy,
+        getTrace: () => traceRing.map((e) => ({ ...e })),
+      }
+    }
+
     return {
+      _test: { createFocusFollower, FOCUS_POLL_MS, FOCUS_RELEASE_WINDOW_MS, FOCUS_RETRY_MS, FOCUS_TRACE_LIMIT },
       inject: ['slots'],
       apply(ctx) {
         const style = document.createElement('style')
@@ -833,7 +1384,7 @@ window.__ModuleLoader__.load({
         const openSession = (id) => {
           const ws = ctx.get?.('uiWorkspace')
           if (!ws?.openSession) throw new Error('uiWorkspace.openSession 不可用')
-          ws.openSession(id)
+          return ws.openSession(id)
         }
         const unarchiveSession = async (id) => {
           const ws = ctx.get?.('uiWorkspace')
@@ -854,48 +1405,24 @@ window.__ModuleLoader__.load({
         )
 
         // 1.8.0：交接归档后，如果人正看着旧会话，就把对话焦点切到新会话（房东 12-14）。
+        // 1.9.0 F-01：状态机在 createFocusFollower；这里只把真实的服务/文档/开会话能力接进去。
         // 焦点不在旧会话、人在面板页、标签页在后台——一律不动。
-        const followArchived = () => {
-          let seen = Date.now()
-          const tick = async () => {
-            if (typeof document !== 'undefined' && document.hidden) return
-            let data
-            try {
-              data = await jget('/focus')
-            } catch {
-              return
-            }
-            const items = Array.isArray(data && data.items) ? data.items : []
-            let newest = seen
-            for (const it of items) {
-              const at = Date.parse(String((it && it.at) || ''))
-              if (!Number.isFinite(at)) continue
-              if (at > newest) newest = at
-              if (at <= seen) continue
-              if (Date.now() - at > 60000) continue
-              if (!focus.id || it.from !== focus.id || !it.to) continue
-              // 约定（问鲸 2604 备考 1）：对话页时 layout.panelInfo.activePanelId 为 null 或 'conversation'；
-              // 设置/插件页是各自的 panel id。宿主哪天改这套面板结构，这里第一个断。
-              const layout = ctx.get?.('layout')
-              const panel = layout?.panelInfo?.getSnapshot?.()?.activePanelId
-              if (panel !== null && panel !== undefined && panel !== 'conversation') continue
-              try {
-                openSession(it.to)
-              } catch {
-                /* 跳不过去就不跳，别把交接本体带坏 */
-              }
-              break
-            }
-            seen = newest
-          }
-          const timer = setInterval(() => {
-            void tick()
-          }, FOCUS_POLL_MS)
-          if (typeof ctx.effect === 'function') {
-            ctx.effect(() => () => clearInterval(timer), 'dsh-torch: 归档焦点')
-          }
+        const follower = createFocusFollower({
+          fetch: () => jget('/focus'),
+          getDocument: () => (typeof document !== 'undefined' ? document : null),
+          getLayout: () => ctx.get?.('layout'),
+          getUiWorkspace: () => ctx.get?.('uiWorkspace'),
+          openSession: (id) => openSession(id),
+        })
+        markFocus = follower.markFocus
+        releaseFocus = follower.releaseFocus
+        if (typeof ctx.effect === 'function') {
+          ctx.effect(() => () => {
+            follower.destroy()
+            if (markFocus === follower.markFocus) markFocus = () => {}
+            if (releaseFocus === follower.releaseFocus) releaseFocus = () => {}
+          }, 'dsh-torch: 归档焦点')
         }
-        followArchived()
 
         ctx.slots.inject('conversation.view', () =>
           ctx.slots.register(

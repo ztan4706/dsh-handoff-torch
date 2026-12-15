@@ -81,3 +81,27 @@ test('matchRule 对空规则表、坏规则都稳', () => {
   assert.equal(matchRule('H:/x', null), null)
   assert.equal(matchRule('H:/x', [{}, { match: '' }]), null)
 })
+
+test('L-01：配了 roomRoot 时空/空白 cwd 一律 stranger＋unknownCwd，不落房主或兜底目录', () => {
+  const cfg = {
+    roomRoot: 'H:/鲸屋/E1021-饱鲸',
+    handoffDir: 'H:/鲸屋/E1021-饱鲸/项目/DSH维护/交接/自动',
+    readHint: 'BOOT',
+    registryPath: '归档.md',
+    handoffHint: 'secret owner command',
+    workspaceRules: [{ match: 'E:/team', readHint: 'team' }],
+  }
+  for (const cwd of ['', '   ', undefined, null]) {
+    const b = bucketFor(cwd, cfg)
+    assert.equal(b.scope, 'stranger')
+    assert.equal(b.unknownCwd, true)
+    assert.equal(b.handoffDir, '')
+    assert.equal(b.readHint, '')
+    assert.equal(b.registryPath, '')
+    assert.equal(b.handoffHint, '')
+    assert.equal(docDirFor(b), '', '未知 cwd 不能拿到任何可写目录')
+  }
+  assert.equal(bucketFor('E:/team', cfg).scope, 'owner')
+  assert.equal(bucketFor('E:/team', cfg).unknownCwd, false)
+  assert.equal(bucketFor('', { handoffDir: 'H:/legacy', readHint: 'r' }).scope, 'owner', '未配 roomRoot 保持旧兼容')
+})
