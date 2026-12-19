@@ -35,9 +35,10 @@ successor session automatically at the hard line. Thresholds are percentages of 
 
 - `handoff_status({limit})` —— 配置、阈值、每个会话的档位、最近 N 条事件、面板接口挂没挂上（`panel`）。**证明插件真的加载了。**
 - `handoff_chains({sessionId?})` —— 本机的交接链路：谁交给了谁、按顺序排开；传自己的 id 返回「你在第几棒」。
-- `handoff_now({reason?, summary?, force?, dryRun?, preset?, links?})` —— **模型主动交接**：活停在干净的地方时调它，
+- `handoff_now({reason?, summary?, force?, dryRun?, preset?, links?, lastOutput?})` —— **模型主动交接**：活停在干净的地方时调它，
   文档 / 下一棒 / 权限继承 / 定时任务改指 / 归档 / 记边一次做完。低于 warn 线或重复交要 `force: true`；
-  `dryRun: true` 只写文档、不动作，验收用；`links` 把本轮真正用过的链接写进文档（★，接班者直接用，别重搜）。
+  `dryRun: true` 只写文档、不动作，验收用；`links` 把本轮真正用过的链接写进文档（★，接班者直接用，别重搜）；
+  `lastOutput` 显式指定交给下一棒的「上一轮最后一段输出」（提醒之后又做了实质工作时用；不传则自动取提醒前的快照）。
 - `handoff_wait({sessionId?, timeoutSeconds?, includeDoc?})` —— **新会话的第一步**：等旧会话把当前这一轮说完
   （它的 agent 转 idle、插件归档它）再返回，顺手把交接文档正文带回来。不传 `sessionId` 就等「把这一棒交给我的那个会话」。
   为的是不把还在写收尾内容的旧会话掐在半句上。
@@ -105,12 +106,14 @@ successor session automatically at the hard line. Thresholds are percentages of 
     handoffSubagents: false      # 子代理 / 侧会话是否也参与交接
     collectLinks: true           # 交接文档附「本轮链接清单」：本轮出现过的 URL / 文件（带行锚点）
     linksMax: 20                 # 链接清单上限
-    toolUsage: true              # 交接文档附「本轮工具使用统计」，并按链累计进 state.chainToolUsage
+    toolUsage: true              # 按链累计各工具调用次数进 state.chainToolUsage；交接文档只留一行前 8 项摘要
 ```
 
 **链接留存与工具统计（1.12.0）**：交接那一刻从 `deriveMessages()` 脚本采集，源会话零额外 token。
 清单里的目标接班者直接用（`handoff_now` 的 `links` 参数标注的加 ★），同一 URL / 文件别重搜；
 `state.chainToolUsage` 按链累计各工具调用次数——「这条链最常用哪些工具」看它，瘦预设的去留也看它。
+链接清单只留最近出现的 `linksMax` 条（默认 20），每条不写来源标注；工具统计在交接文档里只留一行摘要，完整数据看 `handoff_status.chainToolUsage`。
+「上一轮最后一段输出」在投提醒前快照，提醒后的收尾话不会把它顶掉（issue #3）；提醒后又有实质工作就用 `handoff_now` 的 `lastOutput` 显式覆盖。
 
 `readHint` / `registryPath` / `handoffHint` 是给不同工作区留的钩子：插件本身不假设你有固定的启动文件、状态文件或某一份登记表，这些由配置说。
 

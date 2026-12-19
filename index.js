@@ -1819,6 +1819,22 @@ export function apply(ctx, config = {}) {
     return ''
   }
 
+  /**
+   * 1.12.0 修正（issue #3）：提醒是插件投进去的一条 user 消息；旧会话回应它的那段「我先收尾…」
+   * 会被 lastOutputOf 当成「上一轮最后一段输出」，把提醒之前的实质回复挤掉。
+   * 所以投提醒之前先把当时的最后一条 assistant 文本快照进 state；交接时若发现
+   * 当前最新 assistant 文本已经不是那份快照（＝提醒之后新冒出来的收尾话），就用快照。
+   * 提醒之后确实又做了实质工作 → `handoff_now({ lastOutput })` 显式覆盖。
+   */
+  function pickLastOutput(sessionId, agent, explicit) {
+    const explicitText = String(explicit || '').trim()
+    if (explicitText) return explicitText
+    const live = lastOutputOf(agent)
+    const snap = String(state.sessions?.[sessionId]?.preNudgeOutput || '').trim()
+    if (snap && live && live !== snap) return snap
+    return live || snap
+  }
+
   /** 1.12.0：消息历史（链接 / 工具统计都用它）；读不到就当空，不炸交接。 */
   function historyOf(agent) {
     try {
@@ -2335,12 +2351,13 @@ export function apply(ctx, config = {}) {
     const links = cfg.collectLinks !== false ? extractLinks(history, { max: cfg.linksMax }) : []
     const toolUsage = cfg.toolUsage !== false ? countToolCalls(history) : []
     const annotatedLinks = normalizeAnnotatedLinks(opts.links)
+    const lastOutput = pickLastOutput(sessionId, agent, opts.lastOutput)
     let doc = buildHandoffDoc({
       at, reason, summary, sessionId, title, pct,
       tokens: Number(pressure?.pressureTokens || 0),
       budget: windowNow(pressure, sessionId),
       preset, presetSources, permission,
-      lastOutput: lastOutputOf(agent), readHint: room.readHint,
+      lastOutput, readHint: room.readHint,
       chainName, chainIndex, chainTotal, scope: room.scope, cwd, model: modelWant,
       links, annotatedLinks, toolUsage,
     })
@@ -2617,10 +2634,12 @@ export function apply(ctx, config = {}) {
     if (verdict.level === 'warn') {
       if (!row.warnedAt) {
         let claimed = false
+        const preNudge = lastOutputOf(agent)
         commit((d) => {
           const r = d.sessions?.[sessionId]
           if (!r || r.warnedAt) return
           r.warnedAt = stamp
+          if (preNudge) r.preNudgeOutput = preNudge
           claimed = true
         })
         if (claimed) {
@@ -2686,9 +2705,11 @@ export function apply(ctx, config = {}) {
         const g = state.sessions?.[sessionId]?.hardGate
         if (g && g.mode === mode && g.chainId === chainId && Number(g.warnPercent) === thresholds.warnPercent && Number(g.hardPercent) === thresholds.hardPercent) return
         const armedAt = iso()
+        const preNudge = lastOutputOf(agent)
         commit((d) => {
           const r = d.sessions?.[sessionId] || (d.sessions[sessionId] = {})
           r.hardGate = { mode, chainId, warnPercent: thresholds.warnPercent, hardPercent: thresholds.hardPercent, at: armedAt, docPath: null, deliveredAt: null, tries: 0 }
+          if (preNudge) r.preNudgeOutput = preNudge
           if (mode === 'nudge') r.nudgedAt = armedAt
           else r.dryRunAt = armedAt
         })
@@ -3000,6 +3021,11 @@ export function apply(ctx, config = {}) {
           description:
             'Optional: links (URLs or file paths, optionally path#L24) you actually used this round. They are written into the handoff doc marked ★ so the successor uses them directly instead of re-searching. The plugin also auto-collects a full list as a fallback.',
         },
+        lastOutput: {
+          type: 'string',
+          description:
+            'Optional: the last substantive output to hand to the successor. Pass it when you did real work AFTER the pressure reminder (the automatic snapshot would otherwise keep the pre-reminder text). Omit to use the automatic pick.',
+        },
       },
       additionalProperties: false,
     },
@@ -3064,6 +3090,7 @@ export function apply(ctx, config = {}) {
           thresholds: th,
           preset: String(args.preset || '').trim(),
           links: args.links,
+          lastOutput: args.lastOutput,
         })) || {}
       } catch (err) {
         event({ kind: 'handoff-now-failed', sessionId, pct, error: String(err?.message || err) })

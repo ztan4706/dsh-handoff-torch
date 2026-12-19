@@ -183,9 +183,10 @@ test('1.12.0：文档带「本轮链接清单」，标注过的加 ★，清单�
     annotatedLinks: ['https://example.com/a', 'https://only-annotated.com/b'],
   })
   assert.match(doc, /## 附：本轮链接清单/)
-  assert.match(doc, /★ `https:\/\/example\.com\/a`（web_search）/, '标过的加 ★')
-  assert.match(doc, /`H:\\鲸屋\\E1209-问鲸\\MEMORY.md#L24-L50`（read）/, '文件带行锚点')
-  assert.match(doc, /★ `https:\/\/only-annotated\.com\/b`（旧会话标注）/, '模型标注而采集没抓到的也列')
+  assert.match(doc, /★ `https:\/\/example\.com\/a`/, '标过的加 ★')
+  assert.match(doc, /`H:\\鲸屋\\E1209-问鲸\\MEMORY\.md#L24-L50`/, '文件带行锚点')
+  assert.match(doc, /★ `https:\/\/only-annotated\.com\/b`/, '模型标注而采集没抓到的也列')
+  assert.ok(!doc.includes('（web_search）'), '审核 P2-D：来源标注不进文档，省每棒 token')
   assert.match(doc, /别重搜/)
 })
 
@@ -195,7 +196,7 @@ test('1.12.0：没有链接时清单也要说明，别让接班者猜', () => {
   assert.match(doc, /没采到链接/)
 })
 
-test('1.12.0：文档带「本轮工具使用统计」表', () => {
+test('1.12.0：文档只带一行工具使用摘要（审核 P2-D：不写整张表）', () => {
   const doc = buildHandoffDoc({
     sessionId: 's1',
     pct: 52,
@@ -204,11 +205,12 @@ test('1.12.0：文档带「本轮工具使用统计」表', () => {
       { name: 'read', count: 5 },
     ],
   })
-  assert.match(doc, /## 附：本轮工具使用统计/)
-  assert.match(doc, /\| pwsh \| 12 \|/)
-  assert.match(doc, /\| read \| 5 \|/)
+  assert.match(doc, /## 附：工具使用/)
+  assert.match(doc, /pwsh×12 · read×5/)
+  assert.ok(!doc.includes('| pwsh | 12 |'), '不再写整张表')
+  assert.match(doc, /handoff_status\.chainToolUsage/)
   const empty = buildHandoffDoc({ sessionId: 's1', pct: 52 })
-  assert.match(empty, /没读到工具调用/)
+  assert.ok(!empty.includes('工具使用'), '没采到工具就不出这一节')
 })
 
 test('1.12.0：接班 prompt 告知链接清单与「别重搜」', () => {

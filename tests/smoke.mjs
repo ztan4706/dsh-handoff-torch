@@ -872,10 +872,10 @@ test('1.12.0：handoff_now 的 links 标注进文档；链接清单与工具统�
   const doc = fs.readFileSync(out.docPath, 'utf8')
   assert.match(doc, /## 附：本轮链接清单/)
   assert.match(doc, /★ `https:\/\/example\.com\/a`/, 'handoff_now 标注的加 ★')
-  assert.match(doc, /`H:\\鲸屋\\E1209-问鲸\\MEMORY\.md#L24-L50`（read）/, 'read 参数出文件+行锚点')
-  assert.match(doc, /## 附：本轮工具使用统计/)
-  assert.match(doc, /\| web_search \| 1 \|/)
-  assert.match(doc, /\| read \| 1 \|/)
+  assert.match(doc, /`H:\\鲸屋\\E1209-问鲸\\MEMORY\.md#L24-L50`/, 'read 参数出文件+行锚点')
+  assert.match(doc, /## 附：工具使用/)
+  assert.match(doc, /read×1 · web_search×1|web_search×1 · read×1/, '一行摘要，不写整张表')
+  assert.ok(!doc.includes('| read | 1 |'), '不再写整张表')
 
   const st = JSON.parse(fs.readFileSync(path.join(home, 'storages', 'dsh-torch', 'state.json'), 'utf8'))
   const usage = st.chainToolUsage?.['session-old']
@@ -2316,4 +2316,52 @@ test('1.10.0 CAPA-010 复审 P2-1：归档在途单飞，idle 再次触发不重
   const archived = eventRows(fake.home).filter((e) => e.kind === 'archived')
   assert.equal(archived.length, 1, 'archived 事件只写一条')
   assert.ok(!eventRows(fake.home).some((e) => e.kind === 'archive-failed'))
+})
+
+test('1.12.0 issue #3：warn 提醒后的收尾话不抢「上一轮最后一段输出」；显式 lastOutput 可覆盖', async () => {
+  const { handlers, calls, home } = await load({ dryRun: false, settleMs: 5 }, { pressure: 530_000 })
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  let messages = [
+    { role: 'user', content: '干这个' },
+    { role: 'assistant', content: [{ type: 'text', text: '提醒之前真正的实质回复。' }] },
+  ]
+  const agent = fakeAgent('session-old')
+  agent.session.deriveMessages = () => messages
+  await handlers['agent/turn-stopping']({ agent })
+  const st0 = diskState(home)
+  assert.ok(st0.sessions['session-old'].warnedAt, 'warn 已触发')
+  assert.equal(st0.sessions['session-old'].preNudgeOutput, '提醒之前真正的实质回复。')
+  // 旧会话回应提醒的收尾话（真实形状：tool-call 的 arguments 是 JSON 字符串）
+  messages = [
+    ...messages,
+    {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: '到接力线了，我先把手头这轮收好。' },
+        { type: 'tool-call', name: 'handoff_now', arguments: '{}' },
+      ],
+    },
+  ]
+  const out = await def.execute({ reason: '到线' }, { agent })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  const doc = fs.readFileSync(out.docPath, 'utf8')
+  assert.match(doc, /提醒之前真正的实质回复。/)
+  assert.ok(!doc.includes('到接力线了，我先把手头这轮收好。'), '提醒后的收尾话不能顶替上一轮实质输出')
+
+  // 显式 lastOutput（提醒之后确实又做了实质工作）应当覆盖快照
+  const b = await load({ dryRun: false, settleMs: 5 }, { pressure: 530_000 })
+  const def2 = b.calls.defs.find((d) => d.name === 'handoff_now')
+  const agent2 = fakeAgent('session-old')
+  let msgs2 = [
+    { role: 'user', content: '干这个' },
+    { role: 'assistant', content: [{ type: 'text', text: '提醒前的旧回复。' }] },
+  ]
+  agent2.session.deriveMessages = () => msgs2
+  await b.handlers['agent/turn-stopping']({ agent: agent2 })
+  msgs2 = [...msgs2, { role: 'assistant', content: [{ type: 'text', text: '到线了先收尾。' }] }]
+  const out2 = await def2.execute({ reason: '到线', lastOutput: '提醒之后我又完成了真实的修复。' }, { agent: agent2 })
+  assert.equal(out2.ok, true, JSON.stringify(out2))
+  const doc2 = fs.readFileSync(out2.docPath, 'utf8')
+  assert.match(doc2, /提醒之后我又完成了真实的修复。/)
+  assert.ok(!doc2.includes('提醒前的旧回复。'))
 })

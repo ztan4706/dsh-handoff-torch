@@ -65,6 +65,9 @@ test('大小块跳过：超过 maxBlockChars 的块不扫（文件正文倾倒�
   const big = 'x'.repeat(2000) + 'https://hidden.example.org/' + 'y'.repeat(2000)
   const links = extractLinks([msg('tool', [{ type: 'tool-result', content: big }])], { maxBlockChars: 1024 })
   assert.equal(links.filter((l) => l.kind === 'url').length, 0)
+  // 审核修正 P2-F：真实 tool/result 是 {type:'text', text} 块，正文超限同样要跳过
+  const real = extractLinks([msg('tool', [{ type: 'text', text: big }])], { maxBlockChars: 1024 })
+  assert.equal(real.length, 0, '大 text 块也要受 maxBlockChars 约束')
 })
 
 test('上限：max 截断，且去重不占额外名额', () => {
@@ -78,11 +81,70 @@ test('上限：max 截断，且去重不占额外名额', () => {
   assert.equal(links.length, 2)
 })
 
+test('审核修正 P2-C：超过上限时保留最近出现的 max 条（不是最早的）', () => {
+  const links = extractLinks(
+    [
+      msg('user', '旧的 https://a.com/1 https://a.com/2 https://a.com/3'),
+      msg('user', '新的 https://a.com/4'),
+    ],
+    { max: 2 },
+  )
+  assert.deepEqual(links.map((l) => l.value), ['https://a.com/3', 'https://a.com/4'])
+  // 重复出现会挪到末尾：最近又用一次的老链接不该被挤掉
+  const again = extractLinks(
+    [msg('user', 'https://a.com/1 https://a.com/2 https://a.com/3 https://a.com/1')],
+    { max: 2 },
+  )
+  assert.deepEqual(again.map((l) => l.value), ['https://a.com/3', 'https://a.com/1'])
+})
+
+test('审核修正 P1-A：真实 deriveMessages 形状 —— tool-call.arguments 是 JSON 字符串', () => {
+  const links = extractLinks([
+    msg('assistant', [
+      {
+        type: 'tool-call',
+        name: 'read',
+        arguments: JSON.stringify({ file_path: 'H:\\鲸屋\\E1209-问鲸\\MEMORY.md', offset: 24, limit: 27 }),
+      },
+      { type: 'tool-call', name: 'skill', arguments: '{"name": "dsh-maintain"}' },
+      { type: 'tool-call', name: 'read', arguments: 'not json' },
+    ]),
+  ])
+  const file = links.find((l) => l.kind === 'file')
+  assert.ok(file, '真实形状的 read 参数要出文件')
+  assert.equal(file.value, 'H:\\鲸屋\\E1209-问鲸\\MEMORY.md')
+  assert.equal(file.anchor, 'L24-L50')
+  assert.equal(file.source, 'read')
+  assert.equal(toolCallNameOf({ type: 'tool-call', name: 'skill', arguments: '{"name": "dsh-maintain"}' }), 'skill/dsh-maintain')
+})
+
+test('审核修正 P1-B：URL 不截出假文件；JSON 转义的双反斜杠路径与正常路径去重', () => {
+  const links = extractLinks([
+    msg('user', '口在 http://127.0.0.1:8086/v1/models 和 https://github.com/ztan4706/dsh-peer/releases/tag/v0.10.0'),
+    msg('tool', [
+      {
+        type: 'text',
+        text: 'JSON 里是 "H:\\\\鲸屋\\\\E1021-饱鲸\\\\STATE.md"，正文里也写了 H:\\鲸屋\\E1021-饱鲸\\STATE.md',
+      },
+    ]),
+    msg('tool', [{ type: 'text', text: '同上 H:\\鲸屋\\E1021-饱鲸\\STATE.md#L3' }]),
+  ])
+  const files = links.filter((l) => l.kind === 'file')
+  assert.equal(files.length, 1, '同一文件只留一条：' + JSON.stringify(files.map((f) => f.value)))
+  assert.equal(files[0].value, 'H:\\鲸屋\\E1021-饱鲸\\STATE.md')
+  assert.equal(files[0].anchor, 'L3')
+  for (const l of links) assert.ok(!/^[a-z]?:\/\//i.test(l.value) || l.kind === 'url', 'URL 片段不能当文件：' + l.value)
+  const urls = links.filter((l) => l.kind === 'url').map((l) => l.value)
+  assert.ok(urls.includes('http://127.0.0.1:8086/v1/models'))
+  assert.ok(urls.includes('https://github.com/ztan4706/dsh-peer/releases/tag/v0.10.0'))
+})
+
 test('工具名：name / toolName / tool.name 三种形状都认；skill 细化到技能名', () => {
   assert.equal(toolCallNameOf({ type: 'tool-call', name: 'pwsh' }), 'pwsh')
   assert.equal(toolCallNameOf({ type: 'tool-call', toolName: 'grep' }), 'grep')
   assert.equal(toolCallNameOf({ type: 'tool-call', tool: { name: 'glob' } }), 'glob')
   assert.equal(toolCallNameOf({ type: 'tool-call', name: 'skill', input: { name: 'dsh-doc' } }), 'skill/dsh-doc')
+  assert.equal(toolCallNameOf({ type: 'tool-call', name: 'skill', arguments: '{"name":"dsh-doc"}' }), 'skill/dsh-doc')
   assert.equal(toolCallNameOf({ type: 'text', text: 'x' }), '')
 })
 
