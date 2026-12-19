@@ -1,5 +1,18 @@
 # 变更日志
 
+## 1.12.0 — 2026-12-19
+
+**链接留存 + 工具使用统计：接班者别再重搜本轮找过的东西，「这条链最常用哪些工具」开始有数据。**
+
+- 背景（房东 2026-12-19）：交接文档只搬「上一轮最后一段输出」，会话中间搜到的 URL、读过的文件一概不带，接班者只能重新搜一遍，白花 token；专项链的工具去留也没有依据。两份材料其实都在 `agent.session.deriveMessages()` 里——交接那一刻脚本直接采，**源会话零额外 token**。
+- **新增 `lib/links.js`（纯逻辑，可单测）**：`extractLinks(messages)` 从消息历史抽 URL + 本地文件路径——`read` 类工具参数带 `offset/limit` 时出 `#L24-L50` 行锚点，正文里的 `路径#L24` / `路径.ext:34` 也认（含带分隔符的相对路径）；去尾随标点、去重、`max` 截断（默认 20），单块超 32768 字符跳过（文件正文倾倒不是链接查找）。`countToolCalls(messages)` 按工具名计数，`skill` 调用细化到 `skill/<技能名>`；块形状不认识时退到按 tool/result 消息的 `toolName` 数，不整段归零。不赌具体字段名：通用扫描 + 尽力取字段，形状漂移只会少采不会炸。
+- **交接文档两个新「附」章节**：「本轮链接清单」（自动采集全集，`handoff_now` 的 `links` 参数标注的加 ★；标注了但没采到的也单列）与「本轮工具使用统计」（次数降序表）。没采到也写明，别让接班者猜。
+- **接班 prompt** 新增一条：链接/文件用文档清单里的（★ 优先），同一目标别重搜；清单外的才允许重新搜。
+- **`handoff_now` 新增 `links` 参数**（数组）；提醒线文案引导模型把真正用过的链接写进来——自动抽取保「找到过什么」，模型标注保「哪些有用」。
+- **链级累计**：`state.chainToolUsage[链根] = { tools, rounds, lastAt }`，每次交接累加；头一棒还没有链边时按会话 id 记（它就是将来的链根）；`dryRun` 演练不累计。`pruneState` 随链裁剪；`handoff_status` 输出 `chainToolUsage` 可查。
+- **配置**：`collectLinks`（默认 true）、`linksMax`（默认 20）、`toolUsage`（默认 true）。
+- **测试**：新增 `tests/links.test.mjs` 11 条；`decide.test.mjs` 补 4 条（清单章节 / ★ / 行锚点 / 空清单说明 / 统计表 / 接班 prompt）；smoke 补 1 条（links 标注进文档 + 采集 + chainToolUsage 累计）。全套 **188 条（单测 104 + smoke 84），0 FAIL**。**装上新版需要重启 DSH。**
+
 ## 1.11.0 — 2026-12-16
 
 **rc.2 契约耦合修复：交接确认误报（CAPA-009／issue #1）与空闲 schedule-only 自动归档被拒（CAPA-010／issue #2）。**

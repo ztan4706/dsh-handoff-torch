@@ -25,6 +25,8 @@ import {
 import { inspectExistingTool } from './lib/tool-gate.js'
 import { buildChains, positionInChain, relinkHandoff } from './lib/chains.js'
 import { bucketFor, docDirFor } from './lib/rooms.js'
+// 1.12.0：链接留存 + 工具使用统计——都是交接那一刻从消息历史里脚本采集，源会话零额外 token。
+import { extractLinks, countToolCalls } from './lib/links.js'
 // 1.7.0（CAPA-006）：coupling 生命周期判定——重载不是卸载
 import { COUPLE_DEFAULTS, decideRestore, lineLabel, newInstanceId, normalizeLevel } from './lib/couple.js'
 import { StateStore } from './lib/state.js'
@@ -206,6 +208,11 @@ export function apply(ctx, config = {}) {
     // 为什么要能强制：源会话跑的是 cordis，接力后还是 cordis；想让它从某一棒起换成精简预设，
     // 只能在这里钉。
     preset: String(config.preset || '').trim(),
+    // 1.12.0：链接留存与工具使用统计。都默认开——采集是纯脚本、零模型 token；
+    // 嫌文档长可以 collectLinks:false / toolUsage:false 关掉。
+    collectLinks: config.collectLinks !== false,
+    linksMax: Number(config.linksMax) > 0 ? Number(config.linksMax) : 20,
+    toolUsage: config.toolUsage !== false,
     // 1.2.0：交接棒要起在哪个模型上（固定钉；空 = 不钉）。
     // 为什么需要：模型选择是**全局默认**，谁在顶栏切过一次，之后起的会话都跟着走——
     // 「DSH 维护」那条链就因为这样两次起在了千问上。schedule 的 create 只认 cwd/agentPreset，
@@ -794,7 +801,8 @@ export function apply(ctx, config = {}) {
     const removedIds = Object.keys(state.sessions).filter((id) => !keep.has(id))
     const removedTitles = Object.keys(state.titles || {}).filter((id) => !keep.has(id))
     const removedSettings = Object.keys(state.chainSettings || {}).filter((id) => !keep.has(id))
-    if (removedIds.length || removedTitles.length || removedSettings.length) {
+    const removedToolUsage = Object.keys(state.chainToolUsage || {}).filter((id) => !keep.has(id))
+    if (removedIds.length || removedTitles.length || removedSettings.length || removedToolUsage.length) {
       const saved = commit((d) => {
         if (!d.sessions) d.sessions = {}
         for (const id of removedIds) {
@@ -803,6 +811,7 @@ export function apply(ctx, config = {}) {
         }
         for (const id of removedTitles) if (d.titles) delete d.titles[id]
         for (const id of removedSettings) if (d.chainSettings) delete d.chainSettings[id]
+        for (const id of removedToolUsage) if (d.chainToolUsage) delete d.chainToolUsage[id]
       })
       if (removedIds.length && saved.ok) {
         log(`state 裁剪：移除 ${removedIds.length} 个旧会话（保留最近 ${cap} 条链）：${removedIds.join(', ')}`)
@@ -1810,6 +1819,32 @@ export function apply(ctx, config = {}) {
     return ''
   }
 
+  /** 1.12.0：消息历史（链接 / 工具统计都用它）；读不到就当空，不炸交接。 */
+  function historyOf(agent) {
+    try {
+      return agent?.session?.deriveMessages?.() || []
+    } catch {
+      return []
+    }
+  }
+
+  /** 1.12.0：handoff_now 带来的「旧会话标注的真用过的链接」——数组或换行串都行，去重限量。 */
+  function normalizeAnnotatedLinks(raw) {
+    const arr = Array.isArray(raw) ? raw : String(raw || '').split(/[\n;；]+/)
+    const seen = new Set()
+    const out = []
+    for (const item of arr) {
+      const s = String(item || '').trim()
+      if (!s) continue
+      const key = s.replace(/\\/g, '/').replace(/\s+/g, '').toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(s)
+      if (out.length >= 30) break
+    }
+    return out
+  }
+
   function cwdOf(agent) {
     try {
       return String(agent?.session?.header?.cwd || ctx.workingDirectory?.get?.(agent?.session) || '').trim()
@@ -1876,6 +1911,7 @@ export function apply(ctx, config = {}) {
       return (
         `（dsh-torch：这个会话已到 **${pct}%**，动笔线 ${warnPercent}%，硬线 ${hardPercent}%。）\n\n` +
         '现在收尾：**完成手上这一轮**' + (hint ? ` → ${hint}` : '') + ' → **调 `handoff_now`**。\n' +
+        '调 `handoff_now` 时，把本轮真正用过的链接写进 `links` 参数（可选；插件也会自动采集兜底）。\n' +
         '它会写文档、起下一棒、记链路边；归档会**等你这一轮说完**再做，不会把你掐在半句上。' +
         `**别手搓 \`schedule_create\`**——插件不认那条路，边记不上，硬线还会再起一棒。到 ${hardPercent}% 还没交，插件会自己来。` +
         (compactNote ? `\n${compactNote}` : '')
@@ -2294,6 +2330,11 @@ export function apply(ctx, config = {}) {
     const chainName = pos?.name || title
     const chainIndex = pos?.index || 1
     const chainTotal = (pos?.total || 1) + 1
+    // 1.12.0：链接留存 + 工具使用统计。采集发生在交接这一刻、纯脚本，源会话不加 token。
+    const history = cfg.collectLinks !== false || cfg.toolUsage !== false ? historyOf(agent) : []
+    const links = cfg.collectLinks !== false ? extractLinks(history, { max: cfg.linksMax }) : []
+    const toolUsage = cfg.toolUsage !== false ? countToolCalls(history) : []
+    const annotatedLinks = normalizeAnnotatedLinks(opts.links)
     let doc = buildHandoffDoc({
       at, reason, summary, sessionId, title, pct,
       tokens: Number(pressure?.pressureTokens || 0),
@@ -2301,6 +2342,7 @@ export function apply(ctx, config = {}) {
       preset, presetSources, permission,
       lastOutput: lastOutputOf(agent), readHint: room.readHint,
       chainName, chainIndex, chainTotal, scope: room.scope, cwd, model: modelWant,
+      links, annotatedLinks, toolUsage,
     })
     const clash = collisionOf(sessionId)
     if (clash) {
@@ -2320,6 +2362,26 @@ export function apply(ctx, config = {}) {
       return { ok: false, stage: 'doc', code: 'doc-write-failed', error: String(err.message || err), docPath }
     }
     if (clash) event({ kind: 'collision-note', sessionId, tool: clash.tool, dir: clash.dir })
+    // 1.12.0：工具使用统计按链累计进 state——「这条链最常用哪些工具」的数据依据，
+    // 瘦预设去留看它。累不上不致命（文档里那一份才是给接班者看的正主）。
+    // 键：在链上用链根 id；还没边的头一棒，这个会话自己就是将来的链根，用它当键。
+    // dryRun 是演练，不累计，免得真交接时双份。
+    if (toolUsage.length && !dryRun) {
+      const cid = chainIdFor(sessionId) || sessionId
+      if (cid) {
+        commit((d) => {
+          if (!d.chainToolUsage) d.chainToolUsage = {}
+          const row = d.chainToolUsage[cid] || (d.chainToolUsage[cid] = { tools: {}, rounds: 0, lastAt: '' })
+          for (const u of toolUsage) {
+            const name = String(u.name || '')
+            if (!name) continue
+            row.tools[name] = (Number(row.tools[name]) || 0) + Number(u.count || 0)
+          }
+          row.rounds += 1
+          row.lastAt = at
+        })
+      }
+    }
 
     const level = normalizeLevel(opts.level)
     event({
@@ -2750,6 +2812,7 @@ export function apply(ctx, config = {}) {
         sessions: state.sessions,
         pendingArchives: state.pendingArchives,
         handoffOps: state.handoffOps || {},
+        chainToolUsage: state.chainToolUsage || {},
         stateHealth: stateHealth(),
         modelGate: modelGateStatus(),
         collisions: [...manualWrites.entries()].map(([sessionId, rec]) => ({ sessionId, ...rec })),
@@ -2931,6 +2994,12 @@ export function apply(ctx, config = {}) {
           description:
             'Agent preset for THIS successor only (e.g. code). Omit to fall back to the plugin default, then to the source session preset.',
         },
+        links: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional: links (URLs or file paths, optionally path#L24) you actually used this round. They are written into the handoff doc marked ★ so the successor uses them directly instead of re-searching. The plugin also auto-collects a full list as a fallback.',
+        },
       },
       additionalProperties: false,
     },
@@ -2994,6 +3063,7 @@ export function apply(ctx, config = {}) {
           dryRun: args.dryRun === true,
           thresholds: th,
           preset: String(args.preset || '').trim(),
+          links: args.links,
         })) || {}
       } catch (err) {
         event({ kind: 'handoff-now-failed', sessionId, pct, error: String(err?.message || err) })

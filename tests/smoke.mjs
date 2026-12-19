@@ -848,6 +848,43 @@ test('handoff_now：文档 / 下一棒 / 记边一次做完，归档等这一轮
   assert.equal(after.pendingArchives['session-old'], undefined, '归档完就把这笔账销掉')
 })
 
+test('1.12.0：handoff_now 的 links 标注进文档；链接清单与工具统计自动采集', async () => {
+  const { calls, home } = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 })
+  const def = calls.defs.find((d) => d.name === 'handoff_now')
+  const agent = fakeAgent('session-old')
+  agent.session.deriveMessages = () => [
+    { role: 'user', content: '干这个' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: '先查 https://example.com/a 的资料' },
+        { type: 'tool-call', name: 'web_search', input: { queries: ['x'] } },
+        { type: 'text', text: '再读 H:\\鲸屋\\E1209-问鲸\\MEMORY.md 第 24 行起' },
+        { type: 'tool-call', name: 'read', input: { file_path: 'H:\\鲸屋\\E1209-问鲸\\MEMORY.md', offset: 24, limit: 27 } },
+      ],
+    },
+  ]
+  const out = await def.execute(
+    { reason: '到线', links: ['https://example.com/a'] },
+    { agent },
+  )
+  assert.equal(out.ok, true, JSON.stringify(out))
+  const doc = fs.readFileSync(out.docPath, 'utf8')
+  assert.match(doc, /## 附：本轮链接清单/)
+  assert.match(doc, /★ `https:\/\/example\.com\/a`/, 'handoff_now 标注的加 ★')
+  assert.match(doc, /`H:\\鲸屋\\E1209-问鲸\\MEMORY\.md#L24-L50`（read）/, 'read 参数出文件+行锚点')
+  assert.match(doc, /## 附：本轮工具使用统计/)
+  assert.match(doc, /\| web_search \| 1 \|/)
+  assert.match(doc, /\| read \| 1 \|/)
+
+  const st = JSON.parse(fs.readFileSync(path.join(home, 'storages', 'dsh-torch', 'state.json'), 'utf8'))
+  const usage = st.chainToolUsage?.['session-old']
+  assert.ok(usage, '头一棒没有链边，按会话 id（=将来的链根）累计')
+  assert.equal(usage.tools.read, 1)
+  assert.equal(usage.tools.web_search, 1)
+  assert.equal(usage.rounds, 1)
+})
+
 test('handoff_wait：旧会话还在跑就一直等，等它这一轮结束才返回', async () => {
   const { calls, handlers } = await load({ dryRun: false, settleMs: 5 }, { pressure: 600_000 })
   const now = calls.defs.find((d) => d.name === 'handoff_now')

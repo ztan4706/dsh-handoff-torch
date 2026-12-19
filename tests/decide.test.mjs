@@ -171,3 +171,48 @@ test('接班 prompt：屋外会话不带房主协议，回落到通用接手', (
   assert.match(p, /没有房主协议/)
   assert.match(p, /上一轮最后一段输出/)
 })
+
+test('1.12.0：文档带「本轮链接清单」，标注过的加 ★，清单外条目也列', () => {
+  const doc = buildHandoffDoc({
+    sessionId: 's1',
+    pct: 52,
+    links: [
+      { kind: 'url', value: 'https://example.com/a', source: 'web_search' },
+      { kind: 'file', value: 'H:\\鲸屋\\E1209-问鲸\\MEMORY.md', source: 'read', anchor: 'L24-L50' },
+    ],
+    annotatedLinks: ['https://example.com/a', 'https://only-annotated.com/b'],
+  })
+  assert.match(doc, /## 附：本轮链接清单/)
+  assert.match(doc, /★ `https:\/\/example\.com\/a`（web_search）/, '标过的加 ★')
+  assert.match(doc, /`H:\\鲸屋\\E1209-问鲸\\MEMORY.md#L24-L50`（read）/, '文件带行锚点')
+  assert.match(doc, /★ `https:\/\/only-annotated\.com\/b`（旧会话标注）/, '模型标注而采集没抓到的也列')
+  assert.match(doc, /别重搜/)
+})
+
+test('1.12.0：没有链接时清单也要说明，别让接班者猜', () => {
+  const doc = buildHandoffDoc({ sessionId: 's1', pct: 52 })
+  assert.match(doc, /## 附：本轮链接清单/)
+  assert.match(doc, /没采到链接/)
+})
+
+test('1.12.0：文档带「本轮工具使用统计」表', () => {
+  const doc = buildHandoffDoc({
+    sessionId: 's1',
+    pct: 52,
+    toolUsage: [
+      { name: 'pwsh', count: 12 },
+      { name: 'read', count: 5 },
+    ],
+  })
+  assert.match(doc, /## 附：本轮工具使用统计/)
+  assert.match(doc, /\| pwsh \| 12 \|/)
+  assert.match(doc, /\| read \| 5 \|/)
+  const empty = buildHandoffDoc({ sessionId: 's1', pct: 52 })
+  assert.match(empty, /没读到工具调用/)
+})
+
+test('1.12.0：接班 prompt 告知链接清单与「别重搜」', () => {
+  const p = buildSuccessorPrompt({ sessionId: 's-old', title: 't', pct: 55 })
+  assert.match(p, /本轮链接清单/)
+  assert.match(p, /别重搜/)
+})
