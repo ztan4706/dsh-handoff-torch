@@ -196,7 +196,7 @@ test('1.12.0：没有链接时清单也要说明，别让接班者猜', () => {
   assert.match(doc, /没采到链接/)
 })
 
-test('1.12.0：文档只带一行工具使用摘要（审核 P2-D：不写整张表）', () => {
+test('1.12.0：工具统计不进交接文档（审核 P2-D：数据只留 state）', () => {
   const doc = buildHandoffDoc({
     sessionId: 's1',
     pct: 52,
@@ -205,10 +205,8 @@ test('1.12.0：文档只带一行工具使用摘要（审核 P2-D：不写整张
       { name: 'read', count: 5 },
     ],
   })
-  assert.match(doc, /## 附：工具使用/)
-  assert.match(doc, /pwsh×12 · read×5/)
-  assert.ok(!doc.includes('| pwsh | 12 |'), '不再写整张表')
-  assert.match(doc, /handoff_status\.chainToolUsage/)
+  assert.ok(!doc.includes('工具使用'), '连一行摘要也不写进文档')
+  assert.ok(!doc.includes('pwsh×12'), '工具次数不出现在文档')
   const empty = buildHandoffDoc({ sessionId: 's1', pct: 52 })
   assert.ok(!empty.includes('工具使用'), '没采到工具就不出这一节')
 })

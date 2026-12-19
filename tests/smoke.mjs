@@ -873,8 +873,7 @@ test('1.12.0：handoff_now 的 links 标注进文档；链接清单与工具统�
   assert.match(doc, /## 附：本轮链接清单/)
   assert.match(doc, /★ `https:\/\/example\.com\/a`/, 'handoff_now 标注的加 ★')
   assert.match(doc, /`H:\\鲸屋\\E1209-问鲸\\MEMORY\.md#L24-L50`/, 'read 参数出文件+行锚点')
-  assert.match(doc, /## 附：工具使用/)
-  assert.match(doc, /read×1 · web_search×1|web_search×1 · read×1/, '一行摘要，不写整张表')
+  assert.ok(!doc.includes('工具使用'), '工具统计不进交接文档（数据只在 state）')
   assert.ok(!doc.includes('| read | 1 |'), '不再写整张表')
 
   const st = JSON.parse(fs.readFileSync(path.join(home, 'storages', 'dsh-torch', 'state.json'), 'utf8'))

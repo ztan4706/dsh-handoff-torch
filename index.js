@@ -2359,7 +2359,7 @@ export function apply(ctx, config = {}) {
       preset, presetSources, permission,
       lastOutput, readHint: room.readHint,
       chainName, chainIndex, chainTotal, scope: room.scope, cwd, model: modelWant,
-      links, annotatedLinks, toolUsage,
+      links, annotatedLinks,
     })
     const clash = collisionOf(sessionId)
     if (clash) {
