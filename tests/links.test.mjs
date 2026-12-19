@@ -180,3 +180,13 @@ test('空历史不炸', () => {
   assert.deepEqual(extractLinks(undefined, { max: 5 }), [])
   assert.deepEqual(countToolCalls('nonsense'), [])
 })
+
+test('2026-12-19 hotfix：超长多段路径没有 #L 时也不能回溯爆炸', () => {
+  const long = 'H:\\鲸屋\\' + Array.from({ length: 40 }, (_, i) => 'dir' + i).join('\\') + '\\file.md'
+  const t0 = Date.now()
+  const links = extractLinks([msg('tool', [{ type: 'text', text: '看 ' + long + ' 和 项目\\a\\b\\c\\d\\e\\f.txt:34' }])])
+  const ms = Date.now() - t0
+  assert.ok(ms < 1000, 'path regex took ' + ms + 'ms')
+  assert.ok(links.some((l) => l.kind === 'file' && l.value === long), 'long path still extracted')
+  assert.ok(links.some((l) => l.kind === 'file' && /规则|f\.txt/.test(l.value)), 'relative path still extracted')
+})
