@@ -31,6 +31,7 @@ import { extractLinks, countToolCalls } from './lib/links.js'
 import { COUPLE_DEFAULTS, decideRestore, lineLabel, newInstanceId, normalizeLevel } from './lib/couple.js'
 import { StateStore } from './lib/state.js'
 import { classifyScheduleRunResult, isScheduleOnlyRefusal } from './lib/host-contract.js'
+import { successorWorkspacePlacement } from './lib/workspace-compat.js'
 
 // 状态栏那个「handoff xx%」：把一个投影（wire.view）送到浏览器，客户端直接读，不自己折事件。
 // 口径：只认 provider 在 assistant/message 里报的 usage.inputTokens（= 上一次请求的 prompt 大小），
@@ -2462,8 +2463,7 @@ export function apply(ctx, config = {}) {
         }
         let task
         try {
-          const create = {}
-          if (cwd) create.cwd = cwd
+          const create = successorWorkspacePlacement(ctx.get?.('workspaceRegistry'), sessionId, cwd)
           if (presetForChild) create.agentPreset = presetForChild
           task = await ctx.schedule.create({
             title: 'dsh-torch 接班', prompt, timing: { kind: 'at', at: FAR_FUTURE },

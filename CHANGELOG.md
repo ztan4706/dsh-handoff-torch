@@ -1,5 +1,15 @@
 # 变更日志
 
+## 1.13.0 — 2026-12-24
+
+**DSH 0.4.0-alpha.1 兼容：接班会话改用 workspaceId 归属，rc.4 的 cwd 路径保留。**
+
+- 新增 `lib/workspace-compat.js`：旧宿主（无 v3 `environments.mainDirectory` 能力）原样返回 `{cwd}`；v3 宿主先用 `workspaceRegistry.resolveBySession(sessionId)` 取源会话所属工作区，取不到才按默认环境主目录做唯一目录匹配。能确认源会话无工作区时仍可 `{cwd}`；同一目录命中多个工作区且没有成员关系时明确报错，不默认选第一个。
+- `index.js` 的 `new_once.create` 改由该 helper 生成：alpha 上传 `workspaceId`，不再与 `cwd` 混传；`agentPreset`、权限继承、模型闸、交接文档、归档和链状态的其余逻辑不动。
+- 新增 7 条单测（115 条单测全绿）和 2 条 alpha 形状 smoke（87 条 smoke 全绿；全套 202 条 0 FAIL）。旧 rc.4 的 `create.cwd=/workspace/demo` 断言保留。
+- `engines.dsh` 扩为 `>=0.2.2-rc.1 <0.3.0 || 0.4.0-alpha.1`；README 同步。旧版快照 `其他\备份\插件版本\dsh-handoff-torch-1.12.1\`。
+- **加载本版需要重启 DSH**；旧 1.12.1 在 alpha 上已被停用，避免不兼容的继承逻辑启动。
+
 ## 1.12.1 — 2026-12-19
 
 **P1 hotfix（发布后自查发现）：长路径没有 `#L` 时 `lib/links.js` 的回溯爆炸会让 `handoff_now` 卡死。**

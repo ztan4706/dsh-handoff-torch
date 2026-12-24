@@ -2364,3 +2364,52 @@ test('1.12.0 issue #3：warn 提醒后的收尾话不抢「上一轮最后一段
   assert.match(doc2, /提醒之后我又完成了真实的修复。/)
   assert.ok(!doc2.includes('提醒前的旧回复。'))
 })
+
+test('0.4 alpha: workspace v3 source membership produces create.workspaceId, not cwd', async () => {
+  const fake = await load({ dryRun: false, autoStart: true, settleMs: 5 }, { pressure: 650_000 })
+  const originalGet = fake.ctx.get.bind(fake.ctx)
+  fake.ctx.get = (key) => {
+    if (key !== 'workspaceRegistry') return originalGet(key)
+    const archive = originalGet('workspaceRegistry')
+    const wsA = { id: 'ws-a', title: 'A', defaultEnvironmentId: 'env-a' }
+    const wsB = { id: 'ws-b', title: 'B', defaultEnvironmentId: 'env-b' }
+    return {
+      ...archive,
+      environments: { mainDirectory: (id) => ({ 'env-a': '/workspace/a', 'env-b': '/workspace/b/README' })[id] },
+      list: () => [wsA, wsB],
+      resolveBySession: (id) => (id === 'session-old' ? wsA : undefined),
+    }
+  }
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_now')
+  const out = await def.execute({ reason: '到线' }, { agent: fakeAgent('session-old', '/workspace/b/README') })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  const birth = fake.calls.schedule.find((c) => c.op === 'create' && c.req?.target?.kind === 'new_once')
+  assert.ok(birth, 'should create a successor')
+  assert.equal(birth.req.target.create.workspaceId, 'ws-a')
+  assert.equal(Object.hasOwn(birth.req.target.create, 'cwd'), false, 'v3 create must not pass both id and cwd')
+  assert.equal(birth.req.target.create.agentPreset, 'cordis')
+})
+
+test('0.4 alpha: ambiguous directory without session membership fails visibly', async () => {
+  const fake = await load({ dryRun: false, autoStart: true, settleMs: 5 }, { pressure: 650_000 })
+  const originalGet = fake.ctx.get.bind(fake.ctx)
+  fake.ctx.get = (key) => {
+    if (key !== 'workspaceRegistry') return originalGet(key)
+    const archive = originalGet('workspaceRegistry')
+    return {
+      ...archive,
+      environments: { mainDirectory: () => '/workspace/demo' },
+      list: () => [
+        { id: 'ws-a', defaultEnvironmentId: 'env-a' },
+        { id: 'ws-a2', defaultEnvironmentId: 'env-a2' },
+      ],
+      resolveBySession: () => undefined,
+    }
+  }
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_now')
+  const out = await def.execute({ reason: '到线' }, { agent: fakeAgent('session-old', '/workspace/demo') })
+  assert.equal(out.ok, false)
+  assert.equal(out.code, 'create-failed')
+  assert.match(out.error, /Ambiguous workspace/)
+  assert.equal(fake.calls.schedule.some((c) => c.op === 'create' && c.req?.target?.kind === 'new_once'), false)
+})

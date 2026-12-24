@@ -170,7 +170,7 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 
 | 项 | 要求 | 说明 |
 | --- | --- | --- |
-| DSH | `>=0.2.2-rc.1 <0.3.0`（`engines.dsh`） | 低于下限宿主会拒绝加载；高于上限没验过 |
+| DSH | `>=0.2.2-rc.1 <0.3.0 \|\| 0.4.0-alpha.1`（`engines.dsh`） | 保留旧线，只新增已验的 0.4.0-alpha.1；更高版本未声明 |
 | Node | `>=22`（`engines.node`） | 桌面版用它自带的 runtime，不用另装 |
 | Python | **不需要** | 纯 ESM，没有任何 Python 依赖 |
 | 外部服务 | **不需要** | 不连网、不起子进程；只跟宿主自己的 `tokenMeter` / `schedule` / `sessions` / `webServer` 说话 |
