@@ -84,7 +84,7 @@ successor session automatically at the hard line. Thresholds are percentages of 
     dryRun: false
     cooldownSeconds: 300
     settleMs: 1500      # 旧会话这一轮结束后，隔多久再归档（别在收尾函数里撕掉回话）
-    pendingTtlMs: 600000 # 这一轮迟迟不结束时的兜底期限（到期强收）
+    pendingTtlMs: 600000 # 这一轮迟迟不结束时的兜底期限；deadline 会强收非 subagent 的卡死，但绝不自动停掉在途 subagent
     handoffDir: ''      # 空 = <DSH_HOME>/storages/dsh-torch/handoffs
     registryPath: ''    # 可选：接班 prompt 里提醒登记会话的那份表
     forcePermission: '' # 空 = 跟旧会话走
@@ -170,10 +170,10 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 
 | 项 | 要求 | 说明 |
 | --- | --- | --- |
-| DSH | `>=0.2.2-rc.1 <0.3.0 \|\| 0.4.0-alpha.1`（`engines.dsh`） | 保留旧线，只新增已验的 0.4.0-alpha.1；更高版本未声明 |
+| DSH | `>=0.2.2-rc.1 <0.3.0 \|\| 0.4.0-alpha.1 \|\| 0.4.0-rc.1`（`engines.dsh`） | 保留旧线；已验到 0.4.0-rc.1（本版实跑）；更高版本未声明 |
 | Node | `>=22`（`engines.node`） | 桌面版用它自带的 runtime，不用另装 |
 | Python | **不需要** | 纯 ESM，没有任何 Python 依赖 |
-| 外部服务 | **不需要** | 不连网、不起子进程；只跟宿主自己的 `tokenMeter` / `schedule` / `sessions` / `webServer` 说话 |
+| 外部服务 | **不需要** | 不连网、不起子进程；只跟宿主自己的 `tokenMeter` / `schedule` / `sessions` / `webServer` 说话；`subagents` 服务可选（只读列后代；缺了走归档拒因兜底） |
 | 平台 | Windows / macOS / Linux | 路径一律从 `DSH_HOME` 与配置取，没有写死的盘符 |
 
 ## 它会写什么
@@ -200,7 +200,7 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 - 接班会话的权限**不能**在建会话时指定（宿主接口只有 `cwd` 和 `agentPreset`），所以是「建完再补」。
 - 归档旧会话**不在**交接那一刻做：交接发生在旧会话自己的 turn 里，带 `stopActivity` 归档会把它正在写的回话掐断。
   所以先记一笔待归档，等 `agent/status` 转 `idle`（或下一次 `turn-stopping`）再归档；`pendingArchives` 在 `handoff_status` 里能看到。
-- 旧会话如果在 `pendingTtlMs` 内一直不结束（崩溃/挂起），兜底会带 `stopActivity` 强收，事件里标 `why: deadline`。
+- 旧会话如果在 `pendingTtlMs` 内一直不结束（崩溃/挂起），兜底一般会带 `stopActivity` 强收，事件里标 `why: deadline`。**但在途 subagent 是禁区（1.14.0／issue #4）**：deadline 前先只读列 `subagents` 后代；还有 `running` 的就不强归档、不改 `stopActivity:true`，写 `archive-deferred` 事件，把 deadline 顺延一个 `pendingTtlMs`，待归档留在 `pendingArchives` 等 subagent 结束后走普通非强制归档。交接时已查到的在途 subagent 会写在文档前面（名称/id/层级）；文档会明说完成回报回到旧会话、不自动送进本接班会话。旧宿主没有 `subagents` 服务或正好撞竞态时，先试 `stopActivity:false`，拒因是 subagent 同样转 `archive-deferred`，不靠文案升级强停。
 - 新会话应先调 `handoff_wait`：它只看「这一轮结束没有」，不看「文档写好了没有」——文档在起下一棒之前就写好了。
 - **交接配置按房间分桶**：没配 `roomRoot` 的安装保持老行为（一份配置对所有工作区生效）；
   配了之后，屋外会话不再写房主目录、也不套用房主的 `readHint`。交接文档「附」表里标着「协议来源：房主 / 路人」。
@@ -210,7 +210,7 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
   等于把委派掐在半路。
 - DSH 压缩线是按 `dsh-compaction-basic` 的默认参数算的展示值；profile 真改过压缩参数时以 DSH 为准。
 - 链路图不另存真相：`state.json` 里的交接边就是唯一来源，删了它历史就没了。
-- **交接到不确定结果时宁可停住（H-05/H-08）**：宿主 schedule 没有幂等键。每个源会话至多派发一次 `run`；结果 pending/抛错/无明确 id 会停 `handoffOps[source].phase='unknown'`，不自动重试、不释放闸门、`force` 也不越过，只精确对账已知 id 并告警。确认接班后才写 `handedAt`/边/待归档；改指失败停在 `retarget-failed`，不归档，恢复后只重试仍指向旧会话的项。**rc.2 契约（1.11.0／CAPA-009、010）**：`schedule.run` 成功可返回无 `code` 的任务条目，按条目形状有限等待后继；普通归档第一次仍 `stopActivity:false`，仅当 rc.2 结构化拒绝明确只有 `schedule` 活动且旧会话已闲时，才允许一次受控 `stopActivity:true`（事件 `escalated:schedule-only-idle`）；混有 turn/subagent/job、运行中或普通错误绝不升级，仍退避重试，deadline／显式强制才可强停。
+- **交接到不确定结果时宁可停住（H-05/H-08）**：宿主 schedule 没有幂等键。每个源会话至多派发一次 `run`；结果 pending/抛错/无明确 id 会停 `handoffOps[source].phase='unknown'`，不自动重试、不释放闸门、`force` 也不越过，只精确对账已知 id 并告警。确认接班后才写 `handedAt`/边/待归档；改指失败停在 `retarget-failed`，不归档，恢复后只重试仍指向旧会话的项。**rc.2 契约（1.11.0／CAPA-009、010）**：`schedule.run` 成功可返回无 `code` 的任务条目，按条目形状有限等待后继；普通归档第一次仍 `stopActivity:false`，仅当 rc.2 结构化拒绝明确只有 `schedule` 活动且旧会话已闲时，才允许一次受控 `stopActivity:true`（事件 `escalated:schedule-only-idle`）；混有 turn/subagent/job、运行中或普通错误绝不升级，仍退避重试。**1.14.0／issue #4 起，deadline 也只强收非 subagent 的卡死**；有在途 subagent 时记录 `archive-deferred` 并等它们结束，绝不再静默停掉。
 - **模型闸只缓解、未根治（H-12）**：宿主创建会话时不能按会话指定模型，本版仍借全局默认。`model-pin.json` 先落 intent 再改默认，确认接班即回读还原；还原失败留 retry/restore-pending；进程死/租约过期由下个实例恢复，当前是第三方值则标 `orphaned` 不覆盖。**崩溃到下次启动恢复之间，新开会话仍可能继承钉值；活锁被占时本轮连建会话都不做（`model-pin-busy`），不是只放弃钉模型。**
 - **peer 耦合（H-09）**：只写 `coupling.peer` 记住原值/原字段是否存在；原本 off 不认领，原本无字段则真卸载删键，不猜 auto。崩溃/强杀或 DSH 未启时卸载后的恢复（H-10，报告定级 P1）**本版未做、延后另单**。
 - **带 roomRoot 但 cwd 缺失/异常**：未知归属 fail-closed，不写房主 handoffDir，也不回退 `storages/handoffs`；只有已知屋外路人能写自己的 `<cwd>/.dsh/handoff`。

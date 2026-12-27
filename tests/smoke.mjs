@@ -15,9 +15,10 @@ function fakeContext({
   scheduleItems = [],
   projections = null,
   initialModel = null,
+  subagents = [],
 } = {}) {
   const handlers = {}
-  const calls = { schedule: [], registered: [], defs: [], archived: [], archivedVia: [], renamed: [], permissions: [], modelSaves: [] }
+  const calls = { schedule: [], registered: [], defs: [], archived: [], archivedVia: [], renamed: [], permissions: [], modelSaves: [], subagentQueries: [] }
   // 全局默认模型：真实宿主里 `agentDefaultModel.saveSelection` 会写 profile 配置。
   const modelState = { current: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' } }
   if (initialModel) modelState.current = { ...initialModel }
@@ -61,6 +62,12 @@ function fakeContext({
           archiveSession: async (id) => {
             calls.archived.push(id)
             calls.archivedVia.push('workspaceRegistry')
+          },
+        },
+        subagents: {
+          listDescendants: async (id) => {
+            calls.subagentQueries.push(id)
+            return subagents
           },
         },
         sessionTitle: {
@@ -2363,6 +2370,148 @@ test('1.12.0 issue #3：warn 提醒后的收尾话不抢「上一轮最后一段
   const doc2 = fs.readFileSync(out2.docPath, 'utf8')
   assert.match(doc2, /提醒之后我又完成了真实的修复。/)
   assert.ok(!doc2.includes('提醒前的旧回复。'))
+})
+
+test('1.14.0 issue #4：交接时有在途 subagent，文档前列警告并说明回报回旧会话', async () => {
+  const child = {
+    kind: 'child', id: 'session-child', parentId: 'session-old', depth: 1,
+    activity: 'running', mode: 'continuable', label: 'impl', name: 'bootstrap-impl',
+    path: 'bootstrap-impl', hasChildren: false,
+  }
+  const fake = await load(
+    { dryRun: false, autoStart: false, settleMs: 5 },
+    { pressure: 600_000, subagents: [child] },
+  )
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_now')
+  const out = await def.execute({ force: true, summary: '有在途 subagent' }, { agent: fakeAgent('session-old') })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  assert.ok(fake.calls.subagentQueries.includes('session-old'))
+  const doc = fs.readFileSync(out.docPath, 'utf8')
+  assert.match(doc, /交接时仍有 1 个 subagent 在途/)
+  assert.match(doc, /bootstrap-impl/)
+  assert.match(doc, /session-child/)
+  assert.match(doc, /完成回报会回到旧会话/)
+  const warningAt = doc.indexOf('交接时仍有 1 个 subagent 在途')
+  assert.ok(warningAt > 0 && warningAt < doc.indexOf('## 上一轮最后一段输出'))
+  const handoff = eventRows(fake.home).find((e) => e.kind === 'handoff')
+  assert.equal(handoff.inflightSubagents, 1)
+})
+
+test('1.14.0 issue #4：宿主没有 subagents 服务时交接照常，不假报在途数为 0', async () => {
+  const fake = await load(
+    { dryRun: false, autoStart: false, settleMs: 5 },
+    { pressure: 600_000 },
+  )
+  const originalGet = fake.ctx.get.bind(fake.ctx)
+  fake.ctx.get = (key) => (key === 'subagents' ? undefined : originalGet(key))
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_now')
+  const out = await def.execute({ force: true }, { agent: fakeAgent('session-old') })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  const doc = fs.readFileSync(out.docPath, 'utf8')
+  assert.doesNotMatch(doc, /交接时仍有 .* subagent 在途|dsh-torch:inflight-subagents/)
+  assert.equal(eventRows(fake.home).find((e) => e.kind === 'handoff').inflightSubagents, undefined)
+})
+
+test('1.14.0 issue #4：deadline 不杀在途 subagent；拒绝走 subagent 也不强归档；结束后才正常归档', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-1140-subagent-'))
+  const store = path.join(home, 'storages', 'dsh-torch')
+  fs.mkdirSync(store, { recursive: true })
+  const docOld = path.join(store, 'handoff-old.md')
+  const docRace = path.join(store, 'handoff-race.md')
+  const docStuck = path.join(store, 'handoff-stuck.md')
+  for (const file of [docOld, docRace, docStuck]) fs.writeFileSync(file, '# 接力交接\n\n正文。\n', 'utf8')
+  const expired = Date.now() - 1000
+  const seedState = {
+    pendingArchives: {
+      'session-old': { to: 'session-new', at: '2026-12-27T00:00:00.000Z', docPath: docOld, deadline: expired },
+      'session-race': { to: 'session-new-2', at: '2026-12-27T00:00:00.000Z', docPath: docRace, deadline: expired },
+      'session-stuck': { to: 'session-new-3', at: '2026-12-27T00:00:00.000Z', docPath: docStuck, deadline: expired },
+    },
+  }
+  const children = [{
+    kind: 'child', id: 'session-child', parentId: 'session-old', depth: 1,
+    activity: 'running', mode: 'continuable', label: 'impl', name: 'bootstrap-impl',
+    path: 'bootstrap-impl', hasChildren: false,
+  }]
+  const fake = await load(
+    { dryRun: false, autoStart: false, settleMs: 5, pendingTtlMs: 1500 },
+    { home, seedState, pressure: 0, subagents: children },
+  )
+  const flags = {}
+  const originalGet = fake.ctx.get.bind(fake.ctx)
+  fake.ctx.get = (key) => {
+    if (key === 'subagents') {
+      return {
+        listDescendants: async (id) => {
+          fake.calls.subagentQueries.push(id)
+          return id === 'session-old' ? children : []
+        },
+      }
+    }
+    if (key === 'workspaceController') {
+      return {
+        archiveSession: async ({ sessionId, stopActivity }) => {
+          if (!flags[sessionId]) flags[sessionId] = []
+          flags[sessionId].push(stopActivity)
+          if (sessionId === 'session-old' && children.length > 0) {
+            throw new Error('host archive would have killed the running subagent')
+          }
+          if (sessionId === 'session-race' && !stopActivity) {
+            const err = new Error(`cannot archive session '${sessionId}': the session is active (subagent)`)
+            err.name = 'RemoteError'
+            err.code = 'workspace/session-active'
+            err.details = { sessionId, activity: [{ kind: 'subagent', items: [{ id: 'session-child-2' }] }] }
+            throw err
+          }
+          if (sessionId === 'session-stuck' && !stopActivity) {
+            const err = new Error(`cannot archive session '${sessionId}': the session is active (turn)`)
+            err.name = 'RemoteError'
+            err.code = 'workspace/session-active'
+            err.details = { sessionId, activity: [{ kind: 'turn', items: [] }] }
+            throw err
+          }
+          fake.calls.archived.push(sessionId)
+          fake.calls.archivedVia.push('workspaceController')
+        },
+      }
+    }
+    return originalGet(key)
+  }
+  await pause(4300) // warm sweep fires at 4s and is the only caller of the deadline path
+  assert.equal(flags['session-old'], undefined, 'pre-scan saw the running child: no archive call at all')
+  assert.deepEqual(flags['session-race'], [false], 'refusal saying subagent must not escalate to stopActivity:true')
+  assert.deepEqual(flags['session-stuck'], [false, true], 'non-subagent stuck session still gets the deadline force')
+  assert.deepEqual(fake.calls.archived, ['session-stuck'])
+  let st = diskState(home)
+  assert.equal(st.pendingArchives['session-old'].blockedBy, 'subagent')
+  assert.ok(st.pendingArchives['session-old'].deadline > Date.now(), 'deadline is re-armed for the next check')
+  assert.equal(st.pendingArchives['session-old'].subagentCount, 1)
+  assert.equal(st.pendingArchives['session-old'].subagents[0].id, 'session-child')
+  assert.equal(st.pendingArchives['session-race'].blockedBy, 'subagent')
+  assert.ok(st.pendingArchives['session-race'].deadline > Date.now())
+  assert.equal(st.pendingArchives['session-stuck'], undefined)
+  const deferred = eventRows(home).filter((e) => e.kind === 'archive-deferred')
+  assert.equal(deferred.length, 2)
+  assert.ok(deferred.some((e) => e.sessionId === 'session-old' && e.blockedBy === 'subagent' && e.subagentCount === 1))
+  assert.ok(!eventRows(home).some((e) => e.kind === 'archived' && e.sessionId === 'session-old'))
+  const oldDoc = fs.readFileSync(docOld, 'utf8')
+  assert.match(oldDoc, /归档因在途 subagent 暂缓/)
+  assert.match(oldDoc, /没有强归档、也没有停掉它们/)
+  assert.match(oldDoc, /session-child/)
+  assert.match(oldDoc, /完成回报会回到旧会话/)
+  assert.match(fs.readFileSync(docRace, 'utf8'), /归档因在途 subagent 暂缓/)
+
+  // Once the child finishes, the old session follows the ordinary non-forced path.
+  children.length = 0
+  fake.handlers['agent/status']({ agent: { id: 'session-old' }, status: 'idle' })
+  await pause(150)
+  assert.deepEqual(flags['session-old'], [false], 'normal retry only; no stopActivity:true')
+  st = diskState(home)
+  assert.equal(st.pendingArchives?.['session-old'], undefined)
+  const archivedOld = eventRows(home).filter((e) => e.kind === 'archived' && e.sessionId === 'session-old')
+  assert.equal(archivedOld.length, 1)
+  assert.equal(archivedOld[0].afterTurn, true)
+  assert.notEqual(archivedOld[0].forced, true)
 })
 
 test('0.4 alpha: workspace v3 source membership produces create.workspaceId, not cwd', async () => {

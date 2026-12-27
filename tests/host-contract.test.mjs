@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { classifyScheduleRunResult, isScheduleOnlyRefusal } from '../lib/host-contract.js'
+import { classifyScheduleRunResult, isScheduleOnlyRefusal, isSubagentRefusal } from '../lib/host-contract.js'
 
 const entry = (patch = {}) => ({
   id: 'task-rc2', kind: 'at', title: 'dsh-torch 接班', status: 'active',
@@ -57,4 +57,19 @@ test('混合族、空活动、错会话、普通错误、坏 details 一律不�
   assert.equal(isScheduleOnlyRefusal({ code: 'workspace/session-active', details: { activity: [{ kind: 'schedule' }] } }, 'session-old'), false)
   assert.equal(isScheduleOnlyRefusal({ name: 'WorkspaceActiveSessionError', activity: [{ kind: 'schedule' }] }, 'session-old'), false)
   assert.equal(isScheduleOnlyRefusal(null, 'session-old'), false)
+})
+
+test('issue #4：subagent 活动拒绝可识别（结构化 controller／registry＋旧宿主文案安全否决）', () => {
+  const sub = [{ kind: 'subagent', items: [{ id: 'session-child' }] }]
+  assert.equal(isSubagentRefusal(controllerRefusal(sub), 'session-old'), true)
+  assert.equal(isSubagentRefusal(controllerRefusal([{ kind: 'schedule' }, ...sub]), 'session-old'), true)
+  const registry = Object.assign(new Error('active'), {
+    name: 'WorkspaceActiveSessionError', sessionId: 'session-old', activity: sub,
+  })
+  assert.equal(isSubagentRefusal(registry, 'session-old'), true)
+  assert.equal(isSubagentRefusal(new Error("cannot archive session 'session-old': the session is active (subagent)"), 'session-old'), true)
+  assert.equal(isSubagentRefusal(new Error("cannot archive session 'session-old': the session is active (schedule)"), 'session-old'), false)
+  assert.equal(isSubagentRefusal(controllerRefusal([{ kind: 'turn' }]), 'session-old'), false)
+  assert.equal(isSubagentRefusal(controllerRefusal(sub), 'other-session'), false)
+  assert.equal(isSubagentRefusal(null, 'session-old'), false)
 })

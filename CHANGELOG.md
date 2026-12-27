@@ -1,5 +1,18 @@
 # 变更日志
 
+## 1.14.0 — 2026-12-28
+
+**Issue #4：deadline 不再静默强杀在途 subagent；交接文档与事件把在途状态说清楚。**
+
+- **问题**：旧会话到硬线交接后，若派出的 subagent 仍在跑，普通归档会被宿主拒绝（`the session is active (subagent)`）；`pendingTtlMs` 到期后 `deadline` 原先直接调用 `archiveSessionVia(id, true)`，把在途 subagent 一并停掉。它未落盘的工作丢失，完成回报也无处可送，交接文档和事件日志都不提这件事。
+- **deadline 先查再动**：提前用宿主只读 `subagents.listDescendants(sessionId)`（1.5 秒超时，查不到就降级）列 `kind=child` 且 `activity=running` 的后代。只要还有在途 subagent，就不调用强归档，不发 `archived`；待归档保留，写 `archive-deferred` 事件（`blockedBy:'subagent'`、数量、名单），把这一笔的 `deadline` 顺延一个 `pendingTtlMs`（期间走普通非强制归档，subagent 结束后自然归档；下次到期仍有人在途就再顺延）。
+- **旧宿主/竞态双保险**：即使列不出来，deadline 也先试 `stopActivity:false`；拒绝里是 subagent（结构化 activity，或旧宿主明确的 `active (subagent)` 文案）同样转 `archive-deferred`，绝不升级成 `stopActivity:true`。只有不是 subagent 的卡死仍在 deadline 才走原来的强收；`schedule-only-idle` 的受控升级保持原样。
+- **交接文档提前提示**：交接时若查到在途 subagent，文档在「上一轮最后一段输出」之前加警告章节，列出名称／id／层级，并写明旧会话会等它们结束后再归档、完成回报只回旧会话、接班者要结果得去旧会话记录取，别重复开工。deadline 才查到的（原文档没写）会在文末追加同主题提示，带唯一 marker，不重复追加。
+- **状态可见**：`handoff_status.pendingArchives[id]` 多 `blockedBy:'subagent'`／`subagentCount`／`subagents`／`archiveDeferredAt`；`archive-failed` 遇 subagent 拒因也带 `blockedBy:'subagent'`。不改变工具名、参数或返回结构。
+- **测试**：新增 3 条单测（`host-contract` 的 subagent 拒因识别、`decide` 的文档警告）与 3 条 smoke（交接文档提示、无 subagents 服务时照常交接、deadline 不强杀／拒因不强归档／结束后正常归档）。**208 条（单测 118＋smoke 90）全绿**；两条新的 issue #4 行为 smoke 先在 1.13.0 旧代码上运行并 FAIL（`no archive call at all`／缺文档警告），修后全过。
+- **声明**：`engines.dsh` 保留 `|| 0.4.0-rc.1`（2026-12-27 `dsh-engine-sync` 的声明补齐，随本版正式收编）；实际验证宿主 0.4.0-rc.1，Node v24.22.3。旧版快照 `其他\备份\插件版本\dsh-handoff-torch-1.13.0\`。
+- **加载本版需要重启 DSH**；在役仍是 1.13.0，重启后才会带这个修复。
+
 ## 1.13.0 — 2026-12-24
 
 **DSH 0.4.0-alpha.1 兼容：接班会话改用 workspaceId 归属，rc.4 的 cwd 路径保留。**

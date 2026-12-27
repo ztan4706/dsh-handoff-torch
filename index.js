@@ -21,6 +21,7 @@ import {
   buildHandoffDoc,
   buildSuccessorPrompt,
   planSteps,
+  renderSubagentNotice,
 } from './lib/decide.js'
 import { inspectExistingTool } from './lib/tool-gate.js'
 import { buildChains, positionInChain, relinkHandoff } from './lib/chains.js'
@@ -30,7 +31,7 @@ import { extractLinks, countToolCalls } from './lib/links.js'
 // 1.7.0（CAPA-006）：coupling 生命周期判定——重载不是卸载
 import { COUPLE_DEFAULTS, decideRestore, lineLabel, newInstanceId, normalizeLevel } from './lib/couple.js'
 import { StateStore } from './lib/state.js'
-import { classifyScheduleRunResult, isScheduleOnlyRefusal } from './lib/host-contract.js'
+import { classifyScheduleRunResult, isScheduleOnlyRefusal, isSubagentRefusal } from './lib/host-contract.js'
 import { successorWorkspacePlacement } from './lib/workspace-compat.js'
 
 // 状态栏那个「handoff xx%」：把一个投影（wire.view）送到浏览器，客户端直接读，不自己折事件。
@@ -1186,6 +1187,114 @@ export function apply(ctx, config = {}) {
     archivedCache = { mtime: -1, ids: archivedCache.ids }
   }
 
+  // Issue #4: never let the deadline path silently stop a still-running
+  // subagent tree. The host subagents service is optional; when it is not
+  // available the archive refusal below is the second safety net.
+  const SUBAGENT_NOTICE_MARKER = '<!-- dsh-torch:inflight-subagents -->'
+
+  function normalizeRunningSubagents(rows) {
+    if (!Array.isArray(rows)) return []
+    return rows
+      .filter((row) => row && row.kind === 'child' && row.activity === 'running')
+      .map((row) => ({
+        id: String(row.id || ''),
+        name: String(row.path || row.name || row.label || row.id || ''),
+        path: String(row.path || ''),
+        label: String(row.label || ''),
+        mode: String(row.mode || ''),
+        depth: Number(row.depth) > 0 ? Number(row.depth) : 0,
+        hasChildren: row.hasChildren === true,
+      }))
+      .filter((row) => row.id)
+  }
+
+  /** Read-only inspection; never page/load Agents or change the subagent tree. */
+  async function inspectRunningSubagents(sessionId) {
+    const id = String(sessionId || '')
+    if (!id) return { available: false, active: [], reason: 'missing-session' }
+    let svc = null
+    try {
+      svc = ctx.get?.('subagents')
+    } catch {
+      svc = null
+    }
+    if (!svc || typeof svc.listDescendants !== 'function') {
+      return { available: false, active: [], reason: 'subagents-service-unavailable' }
+    }
+    let timer = null
+    try {
+      let signal
+      if (typeof AbortController === 'function') {
+        const ac = new AbortController()
+        signal = ac.signal
+        timer = setTimeout(() => ac.abort(), 1500)
+        if (typeof timer?.unref === 'function') timer.unref()
+      }
+      const rows = await svc.listDescendants(id, signal)
+      if (!Array.isArray(rows)) return { available: false, active: [], reason: 'invalid-descendant-list' }
+      return { available: true, active: normalizeRunningSubagents(rows) }
+    } catch (err) {
+      return { available: false, active: [], reason: String(err?.message || err) }
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  function appendSubagentNotice(docPath, active, deadlineAt) {
+    if (!docPath) return false
+    let current
+    try {
+      current = fs.readFileSync(docPath, 'utf8')
+    } catch {
+      return false
+    }
+    if (current.includes(SUBAGENT_NOTICE_MARKER)) return false
+    try {
+      const notice = renderSubagentNotice(active, { deadlineAt }).trimEnd()
+      writeTextAtomic(docPath, current.replace(/\s*$/, '') + '\n\n' + notice + '\n')
+      return true
+    } catch (err) {
+      warn('failed to append the deferred-archive subagent notice: ' + err.message)
+      return false
+    }
+  }
+
+  function deferArchiveForSubagents(id, pending, active, opts = {}) {
+    const list = Array.isArray(active) ? active : []
+    const count = list.length
+    const why = String(opts.why || 'deadline')
+    const stamp = iso()
+    const nextDeadline = Date.now() + cfg.pendingTtlMs
+    const lastError = count
+      ? `deadline reached; ${count} subagent(s) still running; archive deferred (not killed)`
+      : 'deadline reached; archive refused because a subagent is active; deferred (not killed)'
+    commit((d) => {
+      const cur = d.pendingArchives?.[id]
+      if (!cur) return
+      cur.blockedBy = 'subagent'
+      cur.subagentCount = count || null
+      cur.subagents = list
+      cur.archiveDeferredAt = stamp
+      cur.deadline = nextDeadline
+      cur.retryAt = 0
+      cur.lastError = lastError
+      cur.lastTriedAt = Date.now()
+    })
+    event({
+      kind: 'archive-deferred',
+      sessionId: id,
+      to: pending?.to || null,
+      why,
+      blockedBy: 'subagent',
+      subagentCount: count || null,
+      subagents: list,
+      deadlineExtendedTo: new Date(nextDeadline).toISOString(),
+    })
+    appendSubagentNotice(pending?.docPath, list, stamp)
+    log(`archive for ${id} deferred at ${why}: ${count ? `${count} running subagent(s)` : 'subagent activity reported'}`)
+    return false
+  }
+
   // 放在 archivedSessionIds 的缓存声明之后：剪枝要读归档名单，早调会踩 TDZ。
   pruneState()
 
@@ -1280,50 +1389,89 @@ export function apply(ctx, config = {}) {
     if (!force && Number(p.retryAt) > now) return false
     let stoppedForSchedule = false
     let escalated = ''
-    try {
-      await archiveSessionVia(id, force === true)
-    } catch (err) {
-      if (force) {
-        warn(`归档旧会话失败（${id}）：` + err.message)
-        event({ kind: 'archive-failed', sessionId: id, to: p.to || null, why, stopActivity: true, error: String(err.message || err) })
-        return false
+    let forcedActivity = false
+
+    if (force) {
+      // Issue #4: the old deadline path called archiveSessionVia(true) directly
+      // and silently stopped an in-flight subagent tree (losing its work and
+      // completion report). Check first, then still probe with stopActivity:false
+      // so an old host or a race cannot be talked into killing a child either.
+      const scan = await inspectRunningSubagents(id)
+      if (scan.available && scan.active.length) {
+        return deferArchiveForSubagents(id, p, scan.active, { why })
       }
-      let finalErr = err
-      // 1.10.0 / CAPA-010：rc.2 把指向旧会话的 active schedule（连同 2200 年
-      // 惰性 peer 占位）算作活动，普通归档必被拒。只在结构化拒绝明确只有
-      // schedule、且这一轮确实已闲时，才允许一次受控的 stopActivity:true。
-      // 有 turn/subagent/job、运行中、普通异常、旧宿主无结构错误，仍走原
-      // H-07 路径，始终 stopActivity:false，绝不靠字符串猜。
-      if (isScheduleOnlyRefusal(err, id) && !isSessionRunning(id)) {
-        stoppedForSchedule = true
-        try {
-          await archiveSessionVia(id, true)
+      try {
+        await archiveSessionVia(id, false)
+      } catch (err) {
+        if (isSubagentRefusal(err, id)) {
+          return deferArchiveForSubagents(id, p, scan.active, { why })
+        }
+        if (isScheduleOnlyRefusal(err, id) && !isSessionRunning(id)) {
+          stoppedForSchedule = true
           escalated = 'schedule-only-idle'
-        } catch (err2) {
-          finalErr = err2
+          try {
+            await archiveSessionVia(id, true)
+          } catch (err2) {
+            warn(`deadline archive failed after schedule-only escalation (${id}): ` + err2.message)
+            event({
+              kind: 'archive-failed', sessionId: id, to: p.to || null, why,
+              stopActivity: true, error: String(err2.message || err2), escalated,
+            })
+            return false
+          }
+        } else {
+          forcedActivity = true
+          try {
+            await archiveSessionVia(id, true)
+          } catch (err2) {
+            warn(`force archive still failed (${id}): ` + err2.message)
+            event({ kind: 'archive-failed', sessionId: id, to: p.to || null, why, stopActivity: true, error: String(err2.message || err2) })
+            return false
+          }
         }
       }
-      if (!escalated) {
-        const attempts = Number(p.attempts || 0) + 1
-        const retryAt = now + Math.min(60_000, 1000 * 2 ** Math.min(6, attempts - 1))
-        const lastError = String(finalErr?.message || finalErr)
-        commit((d) => {
-          if (!d.pendingArchives) d.pendingArchives = {}
-          const cur = d.pendingArchives[id]
-          if (!cur) return
-          cur.attempts = attempts
-          cur.retryAt = retryAt
-          cur.lastError = lastError
-          cur.lastTriedAt = now
-        })
-        warn(`归档旧会话失败（${id}），保留待归档，第 ${attempts} 次重试排在 ${new Date(retryAt).toISOString()}：` + lastError)
-        event({
-          kind: 'archive-failed', sessionId: id, to: p.to || null, why,
-          stopActivity: stoppedForSchedule, attempts, retryAt, error: lastError,
-          ...(stoppedForSchedule ? { escalated: 'schedule-only-idle' } : {}),
-        })
-        schedulePendingArchive(id, Math.max(0, retryAt - Date.now()))
-        return false
+    } else {
+      try {
+        await archiveSessionVia(id, false)
+      } catch (err) {
+        let finalErr = err
+        // 1.10.0 / CAPA-010: only a structured schedule-only refusal while idle
+        // may escalate once. A subagent refusal never does.
+        if (isScheduleOnlyRefusal(err, id) && !isSessionRunning(id)) {
+          stoppedForSchedule = true
+          try {
+            await archiveSessionVia(id, true)
+            escalated = 'schedule-only-idle'
+          } catch (err2) {
+            finalErr = err2
+          }
+        }
+        if (!escalated) {
+          const attempts = Number(p.attempts || 0) + 1
+          const retryAt = now + Math.min(60_000, 1000 * 2 ** Math.min(6, attempts - 1))
+          const lastError = String(finalErr?.message || finalErr)
+          const blockedBySubagent = isSubagentRefusal(finalErr, id)
+          commit((d) => {
+            if (!d.pendingArchives) d.pendingArchives = {}
+            const cur = d.pendingArchives[id]
+            if (!cur) return
+            cur.attempts = attempts
+            cur.retryAt = retryAt
+            cur.lastError = lastError
+            cur.lastTriedAt = now
+            if (blockedBySubagent) cur.blockedBy = 'subagent'
+            else if (cur.blockedBy === 'subagent') delete cur.blockedBy
+          })
+          warn(`归档旧会话失败（${id}），保留待归档，第 ${attempts} 次重试排在 ${new Date(retryAt).toISOString()}：` + lastError)
+          event({
+            kind: 'archive-failed', sessionId: id, to: p.to || null, why,
+            stopActivity: stoppedForSchedule, attempts, retryAt, error: lastError,
+            ...(blockedBySubagent ? { blockedBy: 'subagent' } : {}),
+            ...(stoppedForSchedule ? { escalated: 'schedule-only-idle' } : {}),
+          })
+          schedulePendingArchive(id, Math.max(0, retryAt - Date.now()))
+          return false
+        }
       }
     }
     commit((d) => {
@@ -1342,7 +1490,8 @@ export function apply(ctx, config = {}) {
     })
     invalidateArchivedCache()
     event({
-      kind: 'archived', sessionId: id, to: p.to || null, why, afterTurn: why !== 'deadline',
+      kind: 'archived', sessionId: id, to: p.to || null, why, afterTurn: !forcedActivity,
+      ...(forcedActivity ? { forced: true } : {}),
       ...(escalated ? { escalated } : {}),
     })
     log(`旧会话这一轮说完了，已归档 ${id}${p.to ? ` → ${p.to}` : ''}（${why}）`)
@@ -2353,6 +2502,7 @@ export function apply(ctx, config = {}) {
     const toolUsage = cfg.toolUsage !== false ? countToolCalls(history) : []
     const annotatedLinks = normalizeAnnotatedLinks(opts.links)
     const lastOutput = pickLastOutput(sessionId, agent, opts.lastOutput)
+    const subagentScan = await inspectRunningSubagents(sessionId)
     let doc = buildHandoffDoc({
       at, reason, summary, sessionId, title, pct,
       tokens: Number(pressure?.pressureTokens || 0),
@@ -2360,7 +2510,7 @@ export function apply(ctx, config = {}) {
       preset, presetSources, permission,
       lastOutput, readHint: room.readHint,
       chainName, chainIndex, chainTotal, scope: room.scope, cwd, model: modelWant,
-      links, annotatedLinks,
+      links, annotatedLinks, subagents: subagentScan.active,
     })
     const clash = collisionOf(sessionId)
     if (clash) {
@@ -2409,6 +2559,7 @@ export function apply(ctx, config = {}) {
       preset, permission, docPath, cwd, scope: room.scope,
       steps: planSteps(level === 'hard' ? 'hard' : 'warn', { autoStart: cfg.autoStart, dryRun }),
       dryRun,
+      ...(subagentScan.active.length ? { inflightSubagents: subagentScan.active.length } : {}),
     })
     if (dryRun) {
       log(`dryRun：到 ${pct}%，文档写到 ${docPath}，不建会话、不归档`)

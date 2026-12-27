@@ -76,6 +76,31 @@ test('主动交接：模型给的小结进「这一轮做了什么」，没给�
   assert.match(without, /插件不替你总结/)
 })
 
+test('1.14.0 issue #4：交接时有在途 subagent 要写在文档前面，并说明回报回旧会话', () => {
+  const doc = buildHandoffDoc({
+    sessionId: 'session-old',
+    pct: 56,
+    subagents: [
+      { id: 'session-child-1', path: 'bootstrap-impl', mode: 'continuable', depth: 1, hasChildren: false },
+      { id: 'session-child-2', name: 'reviewer', mode: 'one-shot', depth: 2, hasChildren: true },
+    ],
+  })
+  const warning = doc.indexOf('交接时仍有 2 个 subagent 在途')
+  const lastOutput = doc.indexOf('## 上一轮最后一段输出')
+  assert.ok(warning > 0 && warning < lastOutput, 'warning must come before the last-output section')
+  assert.match(doc, /bootstrap-impl/)
+  assert.match(doc, /session-child-1/)
+  assert.match(doc, /reviewer/)
+  assert.match(doc, /不会在 deadline 自动强归档/)
+  assert.match(doc, /完成回报会回到旧会话/)
+  assert.match(doc, /dsh-torch:inflight-subagents/)
+})
+
+test('1.14.0 issue #4：没有在途 subagent 时文档不加警告章节', () => {
+  const doc = buildHandoffDoc({ sessionId: 'session-old', pct: 56, subagents: [] })
+  assert.doesNotMatch(doc, /subagent 在途|dsh-torch:inflight-subagents/)
+})
+
 test('接班 prompt 压成三步，关键动作和底线还在', () => {
   const p = buildSuccessorPrompt({
     docPath: 'C:/x/交接.md',
