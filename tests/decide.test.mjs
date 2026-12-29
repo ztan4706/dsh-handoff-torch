@@ -117,6 +117,21 @@ test('接班 prompt 压成三步，关键动作和底线还在', () => {
   assert.doesNotMatch(p, /归档\.md/, '不配 registryPath 就不提登记表')
 })
 
+test('1.15.0 issue #5：接班 prompt 不再点名 handoff_chains，链路与第几棒仍写明', () => {
+  const p = buildSuccessorPrompt({
+    docPath: 'C:/x/交接.md',
+    sessionId: 'session-old',
+    title: 'demo-chain',
+    pct: 52.3,
+    chainName: 'demo-chain',
+    chainIndex: 38,
+    chainTotal: 39,
+  })
+  assert.match(p, /只接这一条链；别的链上的会话不该动/)
+  assert.match(p, /链路：「demo-chain」第 38 棒（这一棒之后是第 39）/)
+  assert.doesNotMatch(p, /handoff_chains/, '常规接班不再点名 handoff_chains')
+})
+
 test('接班 prompt 的本地化钩子：readHint / registryPath 由配置注入', () => {
   const p = buildSuccessorPrompt({
     sessionId: 's-old',

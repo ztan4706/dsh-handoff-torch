@@ -1,5 +1,17 @@
 # 变更日志
 
+## 1.15.0 — 2026-12-29
+
+**Issue #5：常规接班不再点名 `handoff_chains`；它按会话收窄，传 sessionId 默认只回当前那条链。**
+
+- **问题**：每次接班 prompt 都写「`handoff_chains` 能看清自己在哪条链」，工具描述也写 "Call it before taking over…"，新会话据此调用；而工具即使传了 `sessionId` 也把本机全部链带回来。2026-12-29 实测一次回包 126,644 B／3,243 行（19 条链、147 个节点），当前链只占 23.6 KB，其余 18 条链 72.2 KB（约 57%）与本棒无关也进了上下文。
+- **接班 prompt 去掉点名**：`只接这一条链；别的链上的会话不该动（handoff_chains 能看清自己在哪条链）。` → `只接这一条链；别的链上的会话不该动。`；前面「链路：「名」第 N 棒（这一棒之后是第 N+1）」不动。自动交接与 `handoff_now` 共用这段 prompt，两路同时生效。
+- **工具描述改为按需**：`handoff_chains` 去掉 "Call it before taking over…"，写明撞棒／`chain_relink` 前这类场合才用；`sessionId` 默认只回当前链、`all:true` 才全量。
+- **输出按会话收窄**（只改工具 `execute`，不动 `chainsNow()` 与面板 `/api/dsh-torch/chains`）：`handoff_chains({sessionId})` 命中时 `chains` 只含 `current.chainId` 那一条（数组长度 1，形状不变）；新增可选布尔参数 `all`，`all:true` 回全部链＋`current`；不传参仍是全部链（向后兼容）；找不到该会话时 `current:null`、`chains:[]`，不把别人的链倒出来；新增顶层字段 `chainCount`＝全机链总数。
+- **不改**：`state.json` 数据结构、交接文档格式、配置项、面板接口。
+- **测试**：新增 1 条单测（接班 prompt 不含 `handoff_chains`，链路名与第几棒仍在）＋4 条 smoke（传 id 只回当前链／传 id＋`all:true` 全量／不传参兼容／未知 id 空链），全套 **212 条（单测 119＋smoke 93）全绿**；新测试在 1.14.0 旧码上运行全部 FAIL（单测 1/1、smoke 4/4），修后全过。**旧版快照 `其他\备份\插件版本\dsh-handoff-torch-1.14.0\`（28 文件，改前拍）。**
+- **加载本版需要重启 DSH**；在役仍是 1.14.0，重启后才带这个改动。
+
 ## 1.14.0 — 2026-12-28
 
 **Issue #4：deadline 不再静默强杀在途 subagent；交接文档与事件把在途状态说清楚。**

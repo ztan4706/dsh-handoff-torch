@@ -721,7 +721,7 @@ test('链路接口：GET /api/dsh-torch/chains 给出两条并行链 + 我没在
   assert.equal(unknown.code, 404)
 })
 
-test('handoff_chains 工具：不传 id 也能列出全部链', async () => {
+test('1.15.0 issue #5：handoff_chains 传 sessionId 默认只回当前那条链', async () => {
   process.env.DSH_HOME = seededHome(CHAIN_SESSIONS)
   seq += 1
   const mod = await import('../index.js?smoke=' + seq)
@@ -729,11 +729,58 @@ test('handoff_chains 工具：不传 id 也能列出全部链', async () => {
   mod.apply(fake.ctx, { dryRun: true })
   const def = fake.calls.defs.find((d) => d.name === 'handoff_chains')
   assert.ok(def, '要有 handoff_chains')
+  assert.doesNotMatch(def.description, /Call it before taking over/i, '工具描述不再要求接班前必调')
+  assert.equal(def.parameters.properties.all?.type, 'boolean', '要有可选 all 布尔参数')
   const out = await def.execute({ sessionId: 'd' })
   assert.equal(out.ok, true)
-  assert.equal(out.chains.length, 2)
+  assert.equal(out.chains.length, 1)
+  assert.equal(out.chains[0].id, out.current.chainId, '只回当前会话所在那条链')
   assert.equal(out.current.name, 'maint-chain')
   assert.equal(out.current.index, 2)
+  assert.equal(out.chainCount, 2, 'chainCount 仍是全机链总数')
+})
+
+test('1.15.0 issue #5：handoff_chains 传 sessionId + all:true 回全部链加 current', async () => {
+  process.env.DSH_HOME = seededHome(CHAIN_SESSIONS)
+  seq += 1
+  const mod = await import('../index.js?smoke=' + seq)
+  const fake = fakeContext({ pressure: 1000 })
+  mod.apply(fake.ctx, { dryRun: true })
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_chains')
+  const out = await def.execute({ sessionId: 'd', all: true })
+  assert.equal(out.ok, true)
+  assert.equal(out.chains.length, 2, 'all:true 仍是旧的完整视图')
+  assert.equal(out.current.name, 'maint-chain')
+  assert.equal(out.current.index, 2)
+  assert.equal(out.chainCount, 2)
+})
+
+test('1.15.0 issue #5：handoff_chains 不传参仍列出全部链（向后兼容）', async () => {
+  process.env.DSH_HOME = seededHome(CHAIN_SESSIONS)
+  seq += 1
+  const mod = await import('../index.js?smoke=' + seq)
+  const fake = fakeContext({ pressure: 1000 })
+  mod.apply(fake.ctx, { dryRun: true })
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_chains')
+  const out = await def.execute({})
+  assert.equal(out.ok, true)
+  assert.equal(out.chains.length, 2)
+  assert.equal(out.current, null)
+  assert.equal(out.chainCount, 2)
+})
+
+test('1.15.0 issue #5：handoff_chains 未知 sessionId 不回别人的链', async () => {
+  process.env.DSH_HOME = seededHome(CHAIN_SESSIONS)
+  seq += 1
+  const mod = await import('../index.js?smoke=' + seq)
+  const fake = fakeContext({ pressure: 1000 })
+  mod.apply(fake.ctx, { dryRun: true })
+  const def = fake.calls.defs.find((d) => d.name === 'handoff_chains')
+  const out = await def.execute({ sessionId: 'session-nope' })
+  assert.equal(out.ok, true)
+  assert.equal(out.current, null)
+  assert.equal(out.chains.length, 0)
+  assert.equal(out.chainCount, 2, 'chainCount 仍说得出全机有几条链')
 })
 
 test('备注挂在链上：POST /note {chainId} 存盘，GET /chains 的链带回来；空文本等于删掉', async () => {

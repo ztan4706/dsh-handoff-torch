@@ -34,7 +34,7 @@ successor session automatically at the hard line. Thresholds are percentages of 
 ## 工具
 
 - `handoff_status({limit})` —— 配置、阈值、每个会话的档位、最近 N 条事件、面板接口挂没挂上（`panel`）。**证明插件真的加载了。**
-- `handoff_chains({sessionId?})` —— 本机的交接链路：谁交给了谁、按顺序排开；传自己的 id 返回「你在第几棒」。
+- `handoff_chains({sessionId?, all?})` —— 按需排查本机的交接链路：谁交给了谁、按顺序排开。传自己的 `sessionId` 时**只回你所在的那一条链**并标出「你在第几棒」；要全机所有链传 `all: true`；不传参仍是全部链（兼容）。常规接班**不必**调它——链名与第几棒已在接班 prompt 和交接文档里；只有撞棒排查、`chain_relink` 前这类场合才用。
 - `handoff_now({reason?, summary?, force?, dryRun?, preset?, links?, lastOutput?})` —— **模型主动交接**：活停在干净的地方时调它，
   文档 / 下一棒 / 权限继承 / 定时任务改指 / 归档 / 记边一次做完。低于 warn 线或重复交要 `force: true`；
   `dryRun: true` 只写文档、不动作，验收用；`links` 把本轮真正用过的链接写进文档（★，接班者直接用，别重搜）；
@@ -55,6 +55,7 @@ successor session automatically at the hard line. Thresholds are percentages of 
 几条链可以同时活着（比如一条管依赖升级、一条管功能开发），各接各的棒。
 
 - 链路不另存一份：就是 `state.sessions[*].handoff.to` 拼出来的图（有环防护，缺行兜底）。
+- 工具 `handoff_chains` 是给排查用的：传 `sessionId` 默认只回当前那条链（另带 `chainCount`＝全机链总数），`all: true` 才回全部；常规接班的安全边界由接班 prompt 里的「只接这一条链」及链名／第几棒负责，不必先调它。
 - **对话区 tab「交接链」**：竖排时间线，在役在最上面；点一行打开那个会话；归档的会话会问「取消归档并打开？」。
 - 链名右边一条**备注**：这条链用来干什么。
 - 全归档的链默认收起，点表头展开。

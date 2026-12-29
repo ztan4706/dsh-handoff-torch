@@ -3082,11 +3082,18 @@ export function apply(ctx, config = {}) {
   reg({
     name: 'handoff_chains',
     description:
-      'Read the local session handoff chains (which session handed off to which, in order) and where a given session sits in its chain. Call it before taking over so you do not pick up another chain’s session.',
+      'Inspect local session handoff chains when needed (for example after a collision, or before chain_relink): which session handed off to which, in order, and where a session sits. With sessionId, returns only that session’s chain; pass all:true to list every chain.',
     parameters: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: 'Optional session id (usually the current one) to see its position in the chain.' },
+        sessionId: {
+          type: 'string',
+          description: 'Optional session id (usually the current one) to see its position in the chain; only that chain is returned by default.',
+        },
+        all: {
+          type: 'boolean',
+          description: 'With sessionId, list every chain on the machine instead of only that session’s chain. Default false.',
+        },
       },
       additionalProperties: false,
     },
@@ -3094,7 +3101,12 @@ export function apply(ctx, config = {}) {
     timeoutMs: 15_000,
     isConcurrencySafe: () => true,
     async execute(args = {}) {
-      return { ok: true, ...chainsNow(String(args.sessionId || '')) }
+      const sessionId = String(args.sessionId || '').trim()
+      const snapshot = chainsNow(sessionId)
+      const chainCount = snapshot.chains.length
+      if (!sessionId || args.all === true) return { ok: true, ...snapshot, chainCount }
+      const chains = snapshot.current ? snapshot.chains.filter((c) => c.id === snapshot.current.chainId) : []
+      return { ok: true, ...snapshot, chains, chainCount }
     },
   })
 
