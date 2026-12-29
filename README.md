@@ -171,7 +171,7 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 
 | 项 | 要求 | 说明 |
 | --- | --- | --- |
-| DSH | `>=0.2.2-rc.1 <0.3.0 \|\| 0.4.0-alpha.1 \|\| 0.4.0-rc.1`（`engines.dsh`） | 保留旧线；已验到 0.4.0-rc.1（本版实跑）；更高版本未声明 |
+| DSH | `>=0.2.2-rc.1 <0.3.0 \|\| 0.4.0-alpha.1 \|\| 0.4.0-rc.1 \|\| 0.4.1-alpha.1`（`engines.dsh`） | 保留旧线；已验到 0.4.1-alpha.1（声明由 `dsh-engine-sync` 2026-12-30 自动补齐，随本版收编；更高版本未声明） |
 | Node | `>=22`（`engines.node`） | 桌面版用它自带的 runtime，不用另装 |
 | Python | **不需要** | 纯 ESM，没有任何 Python 依赖 |
 | 外部服务 | **不需要** | 不连网、不起子进程；只跟宿主自己的 `tokenMeter` / `schedule` / `sessions` / `webServer` 说话；`subagents` 服务可选（只读列后代；缺了走归档拒因兜底） |
@@ -206,7 +206,8 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 - **交接配置按房间分桶**：没配 `roomRoot` 的安装保持老行为（一份配置对所有工作区生效）；
   配了之后，屋外会话不再写房主目录、也不套用房主的 `readHint`。交接文档「附」表里标着「协议来源：房主 / 路人」。
 - **撞棒闸**：会话里出现往 `manualHandoffDirs` **写**的工具调用（write / edit / apply_patch，15 分钟窗口内），
-  `handoff_now` 会拒绝并要求 `force: true`；硬线自动交接会**暂停起棒**并投提醒。那种情况下先确认手工那一棒。
+  `handoff_now` 会拒绝并要求 `force: true`；硬线自动交接会**暂停起棒**，只按窗口节流记一条 `collision-blocked` 事件，
+  **不再向本人投递提醒**（1.15.2／issue #6：撞上的就是本人写自己的交接文档，再投提醒会每轮自喂成投递风暴）。那种情况下先确认手工那一棒。
 - **子代理 / 侧会话**默认不参与交接（`handoffSubagents: false`）：给 delegated child 起接班再归档，
   等于把委派掐在半路。
 - DSH 压缩线是按 `dsh-compaction-basic` 的默认参数算的展示值；profile 真改过压缩参数时以 DSH 为准。

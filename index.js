@@ -2838,14 +2838,22 @@ export function apply(ctx, config = {}) {
       }
       const clash = collisionOf(sessionId)
       if (clash && cfg.autoStart) {
-        event({ kind: 'collision-blocked', level: 'hard', sessionId, dir: clash.dir, tool: clash.tool })
-        try {
-          await deliver(
-            nudgeText('hard', pct, thresholds, Number(pressure?.contextWindow || ownWindow), '（检测到手工交接：自动接班已暂停；确认后可用 handoff_now force:true）'),
-            sessionId,
-          )
-        } catch {
-          /* 提醒投不进去也保持暂停 */
+        // 1.15.2（issue #6）：碰撞记录按写者会话存，撞上的永远是「这个会话自己写了
+        // 手工交接目录」。再向本人 deliver 硬线提醒＝每轮 turn-stopping 又起一轮新对话，
+        // 手工写文档期间会自喂成投递风暴。这里只暂停自动接班并按窗口节流记一次事件，
+        // 不再投递；真要交接仍由会话显式调 handoff_now（force:true 可盖过撞棒闸）。
+        const windowMs = cfg.collisionWindowMinutes * 60_000
+        const prev = Date.parse(String(state.sessions?.[sessionId]?.collisionBlockedAt || '')) || 0
+        if (!prev || Date.now() - prev >= windowMs) {
+          let logged = false
+          commit((d) => {
+            const r = d.sessions?.[sessionId] || (d.sessions[sessionId] = {})
+            const last = Date.parse(String(r.collisionBlockedAt || '')) || 0
+            if (last && Date.now() - last < windowMs) return
+            r.collisionBlockedAt = stamp
+            logged = true
+          })
+          if (logged) event({ kind: 'collision-blocked', level: 'hard', sessionId, dir: clash.dir, tool: clash.tool, nudged: false })
         }
         return
       }

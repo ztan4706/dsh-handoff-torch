@@ -1375,6 +1375,30 @@ test('撞棒闸：硬线命中手工交接就暂停自动接班；只读命令�
   assert.equal(after, before, '撞棒时不该再起一棒')
 })
 
+test('issue #6：硬线撞棒不再向本人投递硬线提醒，只按窗口节流记事件（不再自喂成环）', async () => {
+  const manualDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manual-collision-loop-'))
+  const docDir = fs.mkdtempSync(path.join(os.tmpdir(), 'collision-loop-docs-'))
+  const fake = await load(
+    { dryRun: false, autoStart: true, handoffDir: docDir, manualHandoffDirs: [manualDir], settleMs: 5 },
+    { pressure: 650_000 },
+  )
+  fake.handlers['session/event']({ id: 'session-loop' }, {
+    type: 'tool/call',
+    data: { name: 'edit', arguments: JSON.stringify({ file_path: path.join(manualDir, 'hand.md') }) },
+  })
+  for (let i = 0; i < 30; i += 1) await fake.handlers['agent/turn-stopping']({ agent: fakeAgent('session-loop') })
+  const deliveries = fake.calls.schedule.filter((c) => c.op === 'create' && c.req?.title === 'dsh-torch 投递')
+  assert.equal(deliveries.length, 0, '自碰撞不能向本人投递，否则每轮又会起一轮新对话')
+  const created = fake.calls.schedule.filter((c) => c.op === 'create' && c.req?.target?.kind === 'new_once')
+  assert.equal(created.length, 0, '碰撞时仍要暂停自动接班')
+  const events = fs.readFileSync(path.join(fake.home, 'storages', 'dsh-torch', 'events.jsonl'), 'utf8').trim().split('\n')
+    .map((line) => JSON.parse(line)).filter((e) => e.kind === 'collision-blocked')
+  assert.equal(events.length, 1, '同一碰撞窗口只记一次 collision-blocked 事件')
+  assert.equal(events[0].nudged, false)
+  const st = JSON.parse(fs.readFileSync(path.join(fake.home, 'storages', 'dsh-torch', 'state.json'), 'utf8'))
+  assert.ok(st.sessions['session-loop']?.collisionBlockedAt, '要在 state 里留下节流时间')
+})
+
 test('state 裁剪：maxChains 只留最近 N 条已归档链', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-torch-prune-'))
   const store = path.join(home, 'storages', 'dsh-torch')

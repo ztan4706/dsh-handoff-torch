@@ -1,5 +1,16 @@
 # 变更日志
 
+## 1.15.2 — 2026-12-30
+
+**P1 热修（issue #6）：硬线撞棒分支不再向会话本人投递硬线提醒，杜绝自喂成投递风暴。**
+
+- **问题**：1.15.1 的 `onTurnStopping` 硬线分支在 `collisionOf(sessionId)` 命中时每次都 `deliver()` 一条硬线提醒——无一次性闸、无冷却。撞棒记录按写者会话存，命中的永远是「这个会话自己写了手工交接目录」。每条提醒以 schedule 投递形式成为新轮次，新轮结束又触发 `turn-stopping`，15 分钟窗口内循环自喂；2026-12-29 16:37:14–16:39:32 UTC 一位过硬线的手工交接会话 2 分 18 秒被灌 67 条（events seq 1–67，deliver-failed 0）。
+- **修**：碰撞分支只保留「暂停自动接班」与事件记录，**删除向本人的 `deliver`**；`collision-blocked` 按 `collisionWindowMinutes` 窗口在 `state.sessions[id].collisionBlockedAt` 节流，每窗口最多记一条（事件带 `nudged:false`）。`collisionWindowMinutes` 之外重新允许记事件；显式 `handoff_now`（含 `force:true` 盖过撞棒闸）与文档里的撞棒提示不变。
+- **不变**：不改变 `deliver()` 普通路径、warn 一次性闸、`hardGate`、`manualWrites` 判定、`handoff_now` 的撞棒拒绝、交接文档格式；只新增可选 state 字段 `collisionBlockedAt`（旧 state 不用迁移）。
+- **测试**：`tests/smoke.mjs` 新增 issue #6 回归（过硬线＋手工目录 write＋连续 30 次 `agent/turn-stopping` → 0 条 `dsh-torch 投递`、0 个 `new_once`、1 条 `collision-blocked` 事件、state 留节流时间）；旧版 1.15.1 上该断言应为 FAIL（每条 turn-stopping 都投一条）。全套 **214 条（单测 120＋smoke 94）0 FAIL**；新版回归在 1.15.1 旧码上实跑 FAIL（30 条投递 != 0）。
+- **声明**：`engines.dsh` 保留 2026-12-30 `dsh-engine-sync` 自动补的 `|| 0.4.1-alpha.1`（随本版正式收编）；旧版快照 `其他\备份\插件版本\dsh-handoff-torch-1.15.1\`（28 文件，改前拍）。
+- **加载本版需要重启 DSH**；在役仍是 1.15.1，重启后才带这个热修。
+
 ## 1.15.1 — 2026-12-29
 
 **P1 热修：cwd 是文件系统根 `/` 的会话不再被判 `unknown-cwd`，可以交接。**
