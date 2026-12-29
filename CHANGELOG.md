@@ -1,5 +1,15 @@
 # 变更日志
 
+## 1.15.1 — 2026-12-29
+
+**P1 热修：cwd 是文件系统根 `/` 的会话不再被判 `unknown-cwd`，可以交接。**
+
+- **问题**：`lib/rooms.js` · `bucketFor()` 把 `"/"`（以及 `"//"`、`"\\"`）去尾斜杠归一成空串，配了 `roomRoot` 时落入 `unknownCwd:true`；`runHandoff` 在 room 阶段 fail-closed（`handoff-failed where:"room" code:"unknown-cwd"`）——cwd 为 `/` 的会话（NAS 收件箱就是）永远交不了接。
+- **修**：先 trim + 反斜杠转正斜杠；纯斜杠保留为 `"/"`；空串／空白仍为 `""`。根目录的兜底目录是 `/.dsh/handoff`（不再拼出 `//`）。
+- **不变**：命中 `workspaceRules`（如 `{ match: '/' }`）仍走 owner；无规则时 `/` 仍是 stranger（不拿房主四件套）；`unknownCwd` 仍只对真的读不到 cwd 生效；状态格式、配置项、其它接口零改动。
+- **测试**：`tests/rooms.test.mjs` 新增 1 条（根 cwd 不算 unknownCwd、stranger 兜底 `/.dsh/handoff`、`match:'/'` 规则仍 owner、空白仍 unknown）；全套 **213 条（单测 120＋smoke 93）全绿**；新测试在 1.15.0 旧码上 FAIL。旧版快照 `其他\备份\插件版本\dsh-handoff-torch-1.15.0\`（28 文件）。
+- **加载本版需要重启 DSH**；在役仍是 1.15.0，重启后带这个热修。
+
 ## 1.15.0 — 2026-12-29
 
 **Issue #5：常规接班不再点名 `handoff_chains`；它按会话收窄，传 sessionId 默认只回当前那条链。**

@@ -105,3 +105,30 @@ test('L-01：配了 roomRoot 时空/空白 cwd 一律 stranger＋unknownCwd，�
   assert.equal(bucketFor('E:/team', cfg).unknownCwd, false)
   assert.equal(bucketFor('', { handoffDir: 'H:/legacy', readHint: 'r' }).scope, 'owner', '未配 roomRoot 保持旧兼容')
 })
+
+test('1.15.1：cwd 是文件系统根 / 不算 unknownCwd，stranger 兜底目录 / .dsh/handoff；规则可接管', () => {
+  const cfg = {
+    roomRoot: 'H:/鲸屋/E1021-饱鲸',
+    handoffDir: 'H:/鲸屋/E1021-饱鲸/项目/DSH维护/交接/自动',
+    readHint: 'BOOT',
+    registryPath: '归档.md',
+    handoffHint: 'owner cmd',
+  }
+  for (const cwd of ['/', '//', '///', '\\', ' / ']) {
+    const b = bucketFor(cwd, cfg)
+    assert.equal(b.unknownCwd, false, `cwd=${JSON.stringify(cwd)} 不该是 unknownCwd`)
+    assert.equal(b.scope, 'stranger', '根目录不是房主的屋子')
+    assert.equal(b.handoffDir, '', '不拿房主 handoffDir')
+    assert.equal(b.readHint, '', '不拿房主 readHint')
+    assert.equal(b.registryPath, '')
+    assert.equal(b.handoffHint, '')
+    assert.equal(docDirFor(b), '/.dsh/handoff', '根目录的兜底目录不要拼出 //')
+  }
+  const ruled = bucketFor('/', { ...cfg, workspaceRules: [{ match: '/', readHint: 'rule hint' }] })
+  assert.equal(ruled.scope, 'owner', '显式 workspaceRules 命中仍走 owner（NAS 绕路可继续用）')
+  assert.equal(ruled.unknownCwd, false)
+  assert.equal(ruled.readHint, 'rule hint')
+  assert.equal(ruled.handoffDir, cfg.handoffDir, '规则没写 handoffDir 就回落默认')
+  assert.equal(bucketFor('   ', cfg).unknownCwd, true, '真读不到 cwd 仍 fail-closed')
+  assert.equal(bucketFor(undefined, cfg).unknownCwd, true)
+})
