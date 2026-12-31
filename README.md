@@ -171,7 +171,7 @@ DSH 桌面版 / Web 版都可以（需要 `webServer` 才挂链路面板，没�
 
 | 项 | 要求 | 说明 |
 | --- | --- | --- |
-| DSH | `>=0.2.2-rc.1 <0.3.0 \|\| 0.4.0-alpha.1 \|\| 0.4.0-rc.1 \|\| 0.4.1-alpha.1`（`engines.dsh`） | 保留旧线；已验到 0.4.1-alpha.1（声明由 `dsh-engine-sync` 2026-12-30 自动补齐，随本版收编；更高版本未声明） |
+| DSH | `>=0.4.0-rc.1 <=0.4.1-alpha.1`（`engines.dsh`） | 上限钉在本机测通的最新宿主 0.4.1-alpha.1（含 0.4.0-rc.1、0.4.0-rc.2）；这是 2026-12-31 房东定的口径，旧线（0.2.x / 0.4.0-alpha.1）不再声明 |
 | Node | `>=22`（`engines.node`） | 桌面版用它自带的 runtime，不用另装 |
 | Python | **不需要** | 纯 ESM，没有任何 Python 依赖 |
 | 外部服务 | **不需要** | 不连网、不起子进程；只跟宿主自己的 `tokenMeter` / `schedule` / `sessions` / `webServer` 说话；`subagents` 服务可选（只读列后代；缺了走归档拒因兜底） |

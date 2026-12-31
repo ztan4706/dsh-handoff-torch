@@ -48,7 +48,9 @@ test('v3: no membership result falls back to a unique main-directory match', () 
   const wsA = { id: 'ws-a', defaultEnvironmentId: 'env-a' }
   const wsB = { id: 'ws-b', defaultEnvironmentId: 'env-b' }
   const registry = v3([wsA, wsB], { dirs: { 'env-a': dirA, 'env-b': dirB } })
-  assert.deepEqual(successorWorkspacePlacement(registry, 'session-old', dirA.toUpperCase()), { workspaceId: 'ws-a' })
+  // 大小写别名只在大小写不敏感的 Windows 上成立；Linux 上必须传原路径。
+  const cwd = process.platform === 'win32' ? dirA.toUpperCase() : dirA
+  assert.deepEqual(successorWorkspacePlacement(registry, 'session-old', cwd), { workspaceId: 'ws-a' })
 })
 
 test('v3: a genuinely ungrouped session keeps its cwd', () => {

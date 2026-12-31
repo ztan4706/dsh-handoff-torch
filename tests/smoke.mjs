@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { losslessViolations } from '../lib/json-safe.js'
 
 function fakeContext({
   pressure,
@@ -2046,6 +2047,28 @@ test('1.9.0 H-12 busy：活锁占着模型闸时本轮零 create/run/handedAt/op
   assert.equal(st.pendingArchives?.['session-busy'], undefined)
   assert.equal(JSON.parse(fs.readFileSync(path.join(store, 'model-pin.json'), 'utf8')).gate.token, 'live-token')
   assert.ok(eventRows(home).some((e) => e.kind === 'model-pin-busy'))
+})
+
+test('1.15.3 CAPA-016：模型闸在时 handoff_status 返回值仍是宿主认的无损 JSON（from/to 缺字段兜 null）', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'torch-1153-lossless-'))
+  const store = path.join(home, 'storages', 'dsh-torch')
+  fs.mkdirSync(store, { recursive: true })
+  const gate = {
+    token: 'live-token', phase: 'pinned', sessionId: 'other',
+    owner: { pid: process.pid, host: os.hostname(), instanceId: 'live', acquiredAt: Date.now(), expiresAt: Date.now() + 60_000 },
+    // 旧版/别处写下的 gate：prev 缺 model、next 缺 provider——缺字段就是 undefined
+    prev: { provider: 'deepseek-account' },
+    next: { model: 'deepseek-flash' },
+    at: new Date().toISOString(),
+  }
+  fs.writeFileSync(path.join(store, 'model-pin.json'), JSON.stringify({ gate, sessions: {}, rev: 1 }, null, 2))
+  const fake = await load({ dryRun: false, autoStart: false }, { home, pressure: 600_000 })
+  await pause(30)
+  const st = await fake.calls.defs.find((d) => d.name === 'handoff_status').execute({ limit: 3 })
+  assert.deepEqual(losslessViolations(st), [], 'handoff_status 返回值必须过宿主的 lossless JSON 规则')
+  assert.equal(st.modelGate.phase, 'pinned')
+  assert.deepEqual(st.modelGate.from, { provider: 'deepseek-account', model: null })
+  assert.deepEqual(st.modelGate.to, { provider: null, model: 'deepseek-flash' })
 })
 
 test('1.9.0 L-01 集成：配了 roomRoot 但 cwd 未知 → 不写房主目录也不落 STORE_DIR 兜底，零副作用', async () => {

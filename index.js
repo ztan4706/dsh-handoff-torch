@@ -33,6 +33,8 @@ import { COUPLE_DEFAULTS, decideRestore, lineLabel, newInstanceId, normalizeLeve
 import { StateStore } from './lib/state.js'
 import { classifyScheduleRunResult, isScheduleOnlyRefusal, isSubagentRefusal } from './lib/host-contract.js'
 import { successorWorkspacePlacement } from './lib/workspace-compat.js'
+// 1.15.3（CAPA-016）：工具返回值先洗成宿主「无损 JSON」校验认的纯 JSON 值。
+import { toJsonSafe } from './lib/json-safe.js'
 
 // 状态栏那个「handoff xx%」：把一个投影（wire.view）送到浏览器，客户端直接读，不自己折事件。
 // 口径：只认 provider 在 assistant/message 里报的 usage.inputTokens（= 上一次请求的 prompt 大小），
@@ -440,15 +442,19 @@ export function apply(ctx, config = {}) {
       modelJournal.load()
       const g = modelJournal.getSnapshot()?.gate
       if (!g) return null
+      // 1.15.3（CAPA-016）：from/to 的每个字段都兜底成 null——gate 是旧版/别处写的时，
+      // prev/next 可能缺字段（undefined），直接交出去会被宿主的无损 JSON 校验整笔拒收。
+      const ownerPid = Number(g.owner?.pid)
+      const expiresAt = Number(g.owner?.expiresAt)
       return {
         phase: String(g.phase || ''),
         sessionId: String(g.sessionId || ''),
-        ownerPid: Number(g.owner?.pid || 0),
-        expiresAt: Number(g.owner?.expiresAt || 0),
-        from: g.prev ? { provider: g.prev.provider, model: g.prev.model } : null,
-        to: g.next ? { provider: g.next.provider, model: g.next.model } : null,
-        orphanedAt: g.orphanedAt || null,
-        error: g.error || null,
+        ownerPid: Number.isFinite(ownerPid) ? ownerPid : 0,
+        expiresAt: Number.isFinite(expiresAt) ? expiresAt : 0,
+        from: g.prev ? { provider: g.prev.provider ?? null, model: g.prev.model ?? null } : null,
+        to: g.next ? { provider: g.next.provider ?? null, model: g.next.model ?? null } : null,
+        orphanedAt: g.orphanedAt ?? null,
+        error: g.error ?? null,
       }
     } catch {
       return null
@@ -516,12 +522,17 @@ export function apply(ctx, config = {}) {
         throw new Error('MODEL_PIN_BUSY')
       }
       // 先落意图，再碰全局默认；这一刻起就算进程被杀，下个实例也能从日志恢复。
+      // 1.15.3（CAPA-016）：落 state 的 prev/next 也先洗一遍——saveSelection 读回来的对象里若带
+      // undefined 属性（例如省掉的 reasoningEffort），写盘时 JSON.stringify 会悄悄丢掉，但内存里
+      // 的 gate 带着它，handoff_status 一交出去就炸；这里从源头不赋 undefined。
+      const safePrev = toJsonSafe(prev) ?? null
+      const safeNext = toJsonSafe(next) ?? null
       d.gate = {
         token,
         owner: { pid: process.pid, host: os.hostname(), instanceId: STATE_INSTANCE_ID, acquiredAt: now, expiresAt: now + cfg.modelPinLeaseMs },
         phase: 'intent',
-        prev,
-        next,
+        prev: safePrev,
+        next: safeNext,
         sessionId,
         at: iso(),
         updatedAt: iso(),
@@ -654,7 +665,7 @@ export function apply(ctx, config = {}) {
       if (d.gate?.token !== recToken) return
       d.gate.phase = 'orphaned'
       d.gate.orphanedAt = iso()
-      d.gate.current = current
+      d.gate.current = toJsonSafe(current) ?? null
       d.gate.error = '当前默认是第三方值，恢复不覆盖'
     }, { strict: true })
     event({ kind: 'model-restore-orphaned', sessionId: g.sessionId, current })
@@ -2978,7 +2989,10 @@ export function apply(ctx, config = {}) {
     isConcurrencySafe: () => true,
     async execute(args = {}) {
       const limit = Math.max(1, Math.min(20, Number(args.limit) || 8))
-      return {
+      // 1.15.3（CAPA-016）：返回值里有运行期对象（modelGate、handoffOps、state 行…），
+      // 只要混进一个 undefined／非有限数／非普通对象，宿主就整笔拒收（value is not lossless JSON）。
+      // 统一在这里洗成纯 JSON 值再交出去；JSON.stringify 会丢 undefined，不能拿它当校验。
+      return toJsonSafe({
         ok: true,
         config: cfg,
         thresholds: {
@@ -2999,7 +3013,7 @@ export function apply(ctx, config = {}) {
         externalTools,
         coupling,
         panel,
-      }
+      })
     },
   })
 

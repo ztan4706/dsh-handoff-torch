@@ -1,5 +1,21 @@
 # 变更日志
 
+## 1.15.3 — 2026-12-31
+
+**整合版（房东 12-31 21:1x 裁）：engines.dsh 按新规收窄 ＋ CAPA-016 修法——`handoff_status` 返回值统一洗成宿主认的「无损 JSON」。**
+
+- **engines.dsh 收窄**：按 2026-12-31 房东定「兼容上限跟本机测通的最新宿主走」，改成 `>=0.4.0-rc.1 <=0.4.1-alpha.1`（含 0.4.0-rc.2、0.4.1-alpha.1；旧线 0.2.x / 0.4.0-alpha.1 不再声明）。README 运行环境表同步。
+- **CAPA-016 根因**：宿主对工具返回值做严格的 lossless JSON 校验（`snapshotJsonValue`／`walkJsonValue`）——`undefined`、`NaN`／`±Infinity`、`-0`、`Date`／`Map`／`Set`／class 实例、带额外自有属性的数组、循环引用都整笔拒收；`JSON.stringify` 会悄悄丢掉 `undefined`，所以落盘/落 state 看着干净，内存里的返回对象却会让整个调用炸。`handoff_status` 直接交内存对象（`modelGate`、`handoffOps` 等），其中 `modelGateStatus()` 的 `from/to` 若缺字段（`g.prev.provider` 等为 `undefined`）就是那根引信；12-31 17:06 那次失败与交接的 model-pin 窗口重合。
+- **修法**：
+  - 新增 `lib/json-safe.js`：`toJsonSafe(value)`——对象里 `undefined`／function／symbol 属性丢弃、数组元素转 `null`、非有限数→`null`、`-0`→`0`、`Date`→ISO、bigint→字符串、`Map`→对象、`Set`→数组、class 实例→普通对象、循环引用→`'[Circular]'`；`losslessViolations(value)` 按宿主同一套规则列违规点（测试用）。
+  - `handoff_status` 的 `execute` 返回值统一 `toJsonSafe(...)` 后再交出去。
+  - `modelGateStatus()`：`from/to` 每个字段 `?? null`，`ownerPid/expiresAt` 非有限数→0，`orphanedAt`/`error` `?? null`。
+  - 写 state 的模型闸路径（`acquireModelPin` 的 `prev/next`、`recoverModelGate` 的 `current`）先 `toJsonSafe` 再落，不赋 `undefined`。
+- **不变**：工具名、参数、返回结构（字段仍在，缺值变 `null` 而不是消失）；事件、文档、面板接口不动；顺手带上 12-30 问鲸转的 `tests/workspace-compat.test.mjs` 平台门控（Windows 才断言大小写别名，Linux 用原路径）——只改测试夹具，无行为变化。
+- **测试**：新增 `tests/json-safe.test.mjs` 5 条（sanitize 规则＋`losslessViolations` 反例）；`tests/smoke.mjs` 新增 1 条（种子 gate 的 `prev` 缺 model／`next` 缺 provider → `handoff_status` 返回值 `losslessViolations` 空、`from/to` 缺字段为 `null`）。全套 **220 条（单测 125＋smoke 95）0 FAIL**；旧码 1.15.2 上该新 smoke 断言 FAIL（1 fail／94 pass，日志 `其他\缓存\torch-1153-red-20261231\smoke-old-code.log`）。
+- **声明**：`engines.dsh` 口径＝2026-12-31 房东「上限跟本机测通的最新宿主版本走」；CAPA-016 修法按房东 12-31 21:1x 裁示＋根因备忘录 `项目\会话交接\CAPA-016-根因确认-20261231.md`。旧版快照 `其他\备份\插件版本\dsh-handoff-torch-1.15.2\`（28 文件，改前拍）。
+- **加载本版需要重启 DSH**；在役仍是 1.15.2，重启后带这个整合版。
+
 ## 1.15.2 — 2026-12-30
 
 **P1 热修（issue #6）：硬线撞棒分支不再向会话本人投递硬线提醒，杜绝自喂成投递风暴。**
